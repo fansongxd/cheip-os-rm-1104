@@ -65,8 +65,8 @@ if [ "$HOST_ARCH" != aarch64 ]; then
   [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || die "qemu-aarch64 binfmt is not registered"
 fi
 
-ROOT="$WORK/rootfs"; BUILDER="$WORK/builder"; CACHE="$WORK/cache"
-mkdir -p "$CACHE" "$OUT_DIR"
+ROOT="$WORK/rootfs"; BUILDER="$WORK/builder"; CACHE="$WORK/cache"; BOOT_STAGING="$WORK/boot-staging"
+mkdir -p "$CACHE" "$OUT_DIR" "$BOOT_STAGING"
 
 MOUNTED=()
 mount_api() {  # $1 = tree
@@ -184,6 +184,9 @@ assemble_rootfs() {
     ln -sf /bin/busybox "$ROOT/usr/sbin/losetup"
   fi
 
+  mkdir -p "$ROOT/boot" "$BOOT_STAGING"
+  mount --bind "$BOOT_STAGING" "$ROOT/boot"; MOUNTED+=("$ROOT/boot")
+
   mkdir -p "$ROOT/tmp/in"; cp "$DEVICE_APK" "$ROOT/tmp/in/"
   if [ -n "$KERNEL_APK" ]; then
     cp "$KERNEL_APK" "$ROOT/tmp/in/"
@@ -233,9 +236,9 @@ UNIT
   mkdir -p "$OUT_DIR/boot"
   if [ -n "$KERNEL_APK" ]; then
     local k i d
-    k="$(ls -1 "$ROOT"/boot/vmlinuz* 2>/dev/null | sort -V | tail -n1 || true)"
-    i="$(ls -1 "$ROOT"/boot/initramfs* 2>/dev/null | grep -v -- '-extra' | sort -V | tail -n1 || true)"
-    d="$(find "$ROOT" \( -path "$ROOT/proc" -o -path "$ROOT/sys" -o -path "$ROOT/dev" \) -prune -o -name 'msm8992-msft-lumia-octagon-talkman.dtb' -print | head -n1)"
+    k="$(ls -1 "$BOOT_STAGING"/vmlinuz* 2>/dev/null | sort -V | tail -n1 || true)"
+    i="$(ls -1 "$BOOT_STAGING"/initramfs* 2>/dev/null | grep -v -- '-extra' | sort -V | tail -n1 || true)"
+    d="$(find "$ROOT" \( -path "$ROOT/proc" -o -path "$ROOT/sys" -o -path "$ROOT/dev" -o -path "$ROOT/boot" \) -prune -o -name 'msm8992-msft-lumia-octagon-talkman.dtb' -print | head -n1)"
     [ -n "$k" ] && cp "$k" "$OUT_DIR/boot/vmlinuz"   || warn "no /boot/vmlinuz* in the kernel package"
     [ -n "$i" ] && cp "$i" "$OUT_DIR/boot/initramfs" || warn "no initramfs was generated (mkinitfs trigger failed? see the apk log above)"
     [ -n "$d" ] && cp "$d" "$OUT_DIR/boot/"          || warn "talkman DTB not found in the kernel package"
