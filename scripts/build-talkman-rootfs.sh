@@ -58,9 +58,19 @@ bootstrap_host_apk() {
   if command -v apk >/dev/null 2>&1; then
     return 0
   fi
+
+  if command -v apt-get >/dev/null 2>&1; then
+    log "Host apk not found; trying apt-get install apk-tools"
+    if apt-get update -qq && apt-get install -y --no-install-recommends apk-tools >/dev/null 2>&1; then
+      if command -v apk >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
+
   require_cmd tar
   require_cmd curl
-  local host_arch tarball tmp_dir
+  local host_arch tarball tmp_dir extracted_bin
   host_arch="$(uname -m)"
   case "$host_arch" in
     x86_64|aarch64) ;;
@@ -69,7 +79,8 @@ bootstrap_host_apk() {
       exit 1
       ;;
   esac
-  log "Host apk not found; bootstrapping apk.static for ${host_arch}"
+
+  log "Bootstrapping apk binary from Alpine minirootfs for ${host_arch}"
   tmp_dir="$(mktemp -d)"
   tarball="$(curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/latest-releases.yaml" \
     | awk "/file: alpine-minirootfs-.*-${host_arch}\\.tar\\.gz/{print \$2; exit}")"
@@ -78,9 +89,21 @@ bootstrap_host_apk() {
     echo "Failed to resolve Alpine minirootfs tarball for ${host_arch}" >&2
     exit 1
   fi
+
   curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/${tarball}" -o "${tmp_dir}/rootfs.tar.gz"
-  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$tmp_dir" "sbin/apk.static"
-  install -m 0755 "${tmp_dir}/sbin/apk.static" /usr/local/bin/apk
+  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$tmp_dir" \
+    --wildcards \
+    '*sbin/apk.static' '*bin/apk' '*apk.static' 2>/dev/null || true
+
+  extracted_bin="$(find "$tmp_dir" -type f \( -name 'apk.static' -o -name 'apk' \) | head -n 1 || true)"
+  if [ -z "$extracted_bin" ]; then
+    tar -tzf "${tmp_dir}/rootfs.tar.gz" | grep -E 'apk' | head -n 20 >&2 || true
+    rm -rf "$tmp_dir"
+    echo "Failed to locate apk binary inside minirootfs archive" >&2
+    exit 1
+  fi
+
+  install -m 0755 "$extracted_bin" /usr/local/bin/apk
   rm -rf "$tmp_dir"
 }
 
