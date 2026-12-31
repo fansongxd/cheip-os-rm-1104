@@ -25,7 +25,7 @@ KERNEL_APK="${KERNEL_APK:-}"                           # placeholder: path of li
 KERNEL_PKGNAME="${KERNEL_PKGNAME:-linux-postmarketos-qcom-msm8994}"  # name the device APKBUILD depends on
 
 # UNVERIFIED package names: apk aborts if one does not exist in v26.06
-BASE_PACKAGES="${BASE_PACKAGES:-alpine-base postmarketos-base postmarketos-base-systemd postmarketos-initramfs networkmanager openssh-server sudo-rs e2fsprogs}"
+BASE_PACKAGES="${BASE_PACKAGES:-alpine-base postmarketos-base postmarketos-base-systemd postmarketos-initramfs networkmanager openssh-server sudo-rs e2fsprogs util-linux}"
 EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
 ENABLE_UNITS="${ENABLE_UNITS:-NetworkManager.service sshd.service}"
 
