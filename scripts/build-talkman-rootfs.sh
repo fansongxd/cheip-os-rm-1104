@@ -92,7 +92,6 @@ fetch_minirootfs() {
   local base="$ALPINE_MIRROR/$ALPINE_BRANCH/releases/aarch64" url sha file
   if [ -z "$MINIROOTFS_URL" ]; then
     curl -fsSL "$base/latest-releases.yaml" -o "$CACHE/latest-releases.yaml"
-    # one YAML entry per block that starts with "-" in column 0; sha256 may come before or after file
     file="$(awk 'function flush(){ if (f ~ /^alpine-minirootfs-.*-aarch64\.tar\.gz$/ && h != "") { print f, h; found=1; exit } f=""; h="" }
       /^-/ { flush() } /^[ ]+file:/ { f=$2 } /^[ ]+sha256:/ { h=$2 } END { if (!found) flush() }' "$CACHE/latest-releases.yaml")"
     [ -n "$file" ] || die "cannot find the minirootfs in latest-releases.yaml (set MINIROOTFS_URL)"
@@ -139,13 +138,11 @@ build_device_apk() {
 
   local src="$BUILDER/build/device-microsoft-talkman"
   mkdir -p "$src"; cp -a "$DEVICE_DIR"/. "$src"/
-  # uploads from a chat client arrive as *.txt: accept both names (copy only)
   for n in APKBUILD deviceinfo modules-initfs; do
     [ -f "$src/$n" ] || { [ -f "$src/$n.txt" ] && cp "$src/$n.txt" "$src/$n"; } || true
   done
   [ -f "$src/APKBUILD" ] || die "APKBUILD missing"
 
-  # every file in source= must exist, else abuild fails late
   local missing
   missing="$(cd "$src" && bash -c '. ./APKBUILD; for f in $source; do [ -e "$f" ] || echo "$f"; done')"
   [ -z "$missing" ] || die "files listed in APKBUILD source= are missing from $DEVICE_DIR: $(echo $missing)"
@@ -158,7 +155,8 @@ build_device_apk() {
   run_in "$BUILDER" sh -ec '
     export PACKAGER="local build <local@localhost>"
     cd /build/device-microsoft-talkman
-    abuild-keygen -a -i -n
+    abuild-keygen -a -n
+    cp /root/.abuild/*.rsa.pub /etc/apk/keys/
     abuild -F checksum
     abuild -F -r'
   if ! diff -q "$src/APKBUILD.before-checksum" "$src/APKBUILD" >/dev/null; then
@@ -184,13 +182,11 @@ assemble_rootfs() {
   mkdir -p "$ROOT/tmp/in"; cp "$DEVICE_APK" "$ROOT/tmp/in/"
   if [ -n "$KERNEL_APK" ]; then
     cp "$KERNEL_APK" "$ROOT/tmp/in/"
-    # local files are signed by YOUR key: trusted only for these two files
     run_in "$ROOT" sh -c 'apk add --allow-untrusted /tmp/in/'"$(basename "$KERNEL_APK")"
   fi
   run_in "$ROOT" sh -c 'apk add --allow-untrusted /tmp/in/'"$(basename "$DEVICE_APK")"
   rm -rf "$ROOT/tmp/in"
 
-  # ---- configuration written by this script (nothing else is touched)
   echo "$HOSTNAME_" > "$ROOT/etc/hostname"
   printf 'LABEL=pmOS_root / ext4 defaults 0 1\nLABEL=pmOS_boot /boot vfat defaults,nofail 0 2\n' > "$ROOT/etc/fstab"
   : > "$ROOT/etc/machine-id"
@@ -229,7 +225,6 @@ UNIT
   log "installed versions"
   run_in "$ROOT" apk info -v "$KERNEL_PKGNAME" device-microsoft-talkman 2>&1 | sed 's/^/    /' || true
 
-  # ---- boot files for pmOS_boot (only with a kernel)
   mkdir -p "$OUT_DIR/boot"
   if [ -n "$KERNEL_APK" ]; then
     local k i d
@@ -243,7 +238,6 @@ UNIT
     echo "no kernel apk given: no boot files" > "$OUT_DIR/boot/NO-KERNEL.txt"
   fi
 
-  # ---- cleanup
   run_in "$ROOT" sh -c 'rm -rf /var/cache/apk/* /tmp/* /root/.ash_history'
   rm -f "$ROOT/etc/resolv.conf" "$ROOT/usr/bin/qemu-aarch64-static"
   umount_all
@@ -257,7 +251,6 @@ make_image() {
   size_mb="${ROOT_IMG_MB:-$(( used_mb * 13 / 10 ))}"
   [ "$size_mb" -ge 600 ] || size_mb=600
   rm -f "$img"
-  # orphan_file needs e2fsprogs >= 1.47 on the phone side as well: keep it off
   mke2fs -q -t ext4 -L pmOS_root -O ^orphan_file -d "$ROOT" "$img" "${size_mb}M" 2>/dev/null \
     || mke2fs -q -t ext4 -L pmOS_root -d "$ROOT" "$img" "${size_mb}M"
   ( cd "$OUT_DIR" && sha256sum "$IMG_NAME" > SHA256SUMS )
