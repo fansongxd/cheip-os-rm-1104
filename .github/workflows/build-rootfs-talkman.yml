@@ -1,0 +1,102 @@
+name: Build rootfs (Lumia 950 talkman)
+
+# Builds microsoft-talkman-root.img (ext4, aarch64) from an Alpine minirootfs, WITHOUT pmbootstrap.
+# Nothing here writes to a phone or makes a release; the result is a workflow artifact.
+#
+# Optional input files (NOT in kernel/, so kernel-debug-talkman.yml is not triggered):
+#   talkman/apk/linux-postmarketos-qcom-msm8994-*.apk   your kernel package (placeholder: 6.18.66-r2)
+# The device folder (APKBUILD + its source files) is read from device-microsoft-talkman/.
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_apk_url:
+        description: "Direct https URL of your kernel .apk (empty = talkman/apk/*.apk if present, else no kernel)"
+        default: ""
+      kernel_apk_sha256:
+        description: "SHA-256 of that .apk (REQUIRED when a URL is given)"
+        default: ""
+      phone_user:
+        description: "Login name created in the image"
+        default: "lumia"
+      phone_ssh_pubkey:
+        description: "One SSH PUBLIC key line for that user (recommended instead of a password)"
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: "Guard - no password hash in a public repository"
+        env:
+          HASH: ${{ secrets.PHONE_PASSWORD_HASH }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ -n "$HASH" ] && [ "$IS_PRIVATE" != "true" ]; then
+            echo "::error::PHONE_PASSWORD_HASH is set but this repository is public: anyone signed in to GitHub could download the image. Use phone_ssh_pubkey only, or make the repository private."
+            exit 1
+          fi
+
+      - name: Host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static binfmt-support e2fsprogs file curl xz-utils libarchive-tools cpio zstd python3
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 || sudo update-binfmts --enable qemu-aarch64
+          ls /proc/sys/fs/binfmt_misc/ | grep qemu-aarch64
+
+      - name: Kernel apk (optional)
+        env:
+          URL: ${{ inputs.kernel_apk_url }}
+          SHA: ${{ inputs.kernel_apk_sha256 }}
+        run: |
+          mkdir -p work-in
+          if [ -n "$URL" ]; then
+            [ -n "$SHA" ] || { echo "::error::kernel_apk_sha256 is required with kernel_apk_url"; exit 1; }
+            curl -fsSL --proto '=https' --proto-redir '=https' -o work-in/kernel.apk "$URL"
+            echo "$SHA  work-in/kernel.apk" | sha256sum -c -
+            echo "KERNEL_APK=$PWD/work-in/kernel.apk" >> "$GITHUB_ENV"
+          elif ls talkman/apk/*.apk >/dev/null 2>&1; then
+            k="$(ls -1 talkman/apk/*.apk | sort -V | tail -n1)"
+            echo "using $k"
+            echo "KERNEL_APK=$PWD/$k" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no kernel apk: the image will have no kernel and no boot files (placeholder build)"
+          fi
+
+      - name: Build the image
+        env:
+          PHONE_USER: ${{ inputs.phone_user }}
+          PHONE_SSH_PUBKEY: ${{ inputs.phone_ssh_pubkey }}
+          PHONE_PASSWORD_HASH: ${{ secrets.PHONE_PASSWORD_HASH }}
+          DEVICE_DIR: device-microsoft-talkman
+          OUT_DIR: ${{ github.workspace }}/out
+          WORK: ${{ runner.temp }}/talkman-work
+        run: sudo -E bash scripts/build-talkman-rootfs.sh
+
+      - name: Verify (again, separate log)
+        run: bash scripts/verify-talkman-rootfs.sh out/microsoft-talkman-root.img out/boot
+
+      - name: Compress
+        run: |
+          cd out
+          xz -T0 -3 -k microsoft-talkman-root.img
+          rm microsoft-talkman-root.img
+          sha256sum microsoft-talkman-root.img.xz > SHA256SUMS
+          ls -la . boot
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: talkman-rootfs-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
