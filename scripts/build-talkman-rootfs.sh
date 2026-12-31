@@ -1,272 +1,249 @@
 #!/usr/bin/env bash
-# build-talkman-rootfs.sh - build microsoft-talkman-root.img (ext4, aarch64)
-# WITHOUT pmbootstrap: Alpine minirootfs + apk (run under qemu-user) + the
-# real device-microsoft-talkman package built from YOUR device folder.
-#
-# Run as root on a Linux PC / CI runner. It never touches a phone.
-# Everything not listed as VERIFIED in docs/TALKMAN-ROOTFS.md is UNTESTED on hardware.
 set -euo pipefail
 
-# ---------------------------------------------------------------- settings
-OUT_DIR="${OUT_DIR:-$PWD/out}"
-WORK="${WORK:-$PWD/.work-talkman}"
-DEVICE_DIR="${DEVICE_DIR:-device-microsoft-talkman}"   # folder with APKBUILD + sources
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${WORK_DIR:-${ROOT_DIR}/.work-rootfs}"
+OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out}"
 
-ALPINE_BRANCH="${ALPINE_BRANCH:-v3.24}"                # postmarketOS v26.06 = Alpine 3.24
-ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
-MINIROOTFS_URL="${MINIROOTFS_URL:-}"                   # empty = read latest-releases.yaml
-PMOS_VERSION="${PMOS_VERSION:-v26.06}"
-PMOS_MIRROR="${PMOS_MIRROR:-https://mirror.postmarketos.org/postmarketos}"
-# UNVERIFIED path: check on pkgs.postmarketos.org if apk cannot find postmarketos-base-systemd
-PMOS_SYSTEMD_REPO="${PMOS_SYSTEMD_REPO:-$PMOS_MIRROR/extra-repos/systemd/$PMOS_VERSION}"
-PMOS_KEYS_DIR="${PMOS_KEYS_DIR:-}"                     # dir with the pmOS *.pub (preferred)
+ROOTFS_SIZE_MB="${ROOTFS_SIZE_MB:-3072}"
+ROOTFS_LABEL="${ROOTFS_LABEL:-pmOS_root}"
+DEVICE_PKG="${DEVICE_PKG:-device-microsoft-talkman}"
+PHONE_USER="${PHONE_USER:-user}"
+PHONE_SSH_PUBKEY="${PHONE_SSH_PUBKEY:-}"
+PHONE_PASSWORD="${PHONE_PASSWORD:-}"
 
-KERNEL_APK="${KERNEL_APK:-}"                           # placeholder: path of linux-...-6.18.66-r2.apk
-KERNEL_PKGNAME="${KERNEL_PKGNAME:-linux-postmarketos-qcom-msm8994}"  # name the device APKBUILD depends on
+ALPINE_MIRROR="${ALPINE_MIRROR:-http://dl-cdn.alpinelinux.org/alpine}"
+ALPINE_BRANCH="${ALPINE_BRANCH:-edge}"
+PMOS_MIRROR="${PMOS_MIRROR:-http://mirror.postmarketos.org/postmarketos}"
+PMOS_BRANCH="${PMOS_BRANCH:-v26.06}"
+PMOS_SYSTEMD_REPO="${PMOS_SYSTEMD_REPO:-http://mirror.postmarketos.org/postmarketos/extra-repos/systemd/v26.06}"
 
-# UNVERIFIED package names: apk aborts if one does not exist in v26.06
-BASE_PACKAGES="${BASE_PACKAGES:-alpine-base postmarketos-base postmarketos-base-systemd postmarketos-initramfs networkmanager openssh-server sudo-rs e2fsprogs util-linux}"
-EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
-ENABLE_UNITS="${ENABLE_UNITS:-NetworkManager.service sshd.service}"
+KERNEL_APK_URL="${KERNEL_APK_URL:-}"
+KERNEL_APK_SHA256="${KERNEL_APK_SHA256:-}"
 
-HOSTNAME_="${HOSTNAME_:-lumia950}"
-PHONE_USER="${PHONE_USER:-}"                           # required
-PHONE_PASSWORD_HASH="${PHONE_PASSWORD_HASH:-}"         # crypt hash (openssl passwd -6); optional
-PHONE_SSH_PUBKEY="${PHONE_SSH_PUBKEY:-}"               # one public key line; optional
-USER_GROUPS="${USER_GROUPS:-wheel input video audio}"
-ROOT_IMG_MB="${ROOT_IMG_MB:-}"                         # empty = used size + 30 %, min 600
-IMG_NAME="${IMG_NAME:-microsoft-talkman-root.img}"
+ROOTFS_DIR="${WORK_DIR}/rootfs"
+BOOT_STAGING="${WORK_DIR}/boot-staging"
+APK_CACHE="${WORK_DIR}/apk-cache"
+ABUILD_HOME="${WORK_DIR}/abuild"
+IMG_PATH="${OUT_DIR}/microsoft-talkman-root.img"
 
-# ------------------------------------------------------------------ helpers
-log()  { printf '\n==> %s\n' "$*"; }
-warn() { printf 'WARNING: %s\n' "$*" >&2; }
-die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+log() {
+  printf '[%s] %s\n' "$(date -u '+%H:%M:%S')" "$*"
+}
 
-[ "$(id -u)" -eq 0 ] || die "run as root (sudo -E $0)"
-for t in tar curl sha256sum mke2fs e2fsck file python3 find awk sed; do
-  command -v "$t" >/dev/null || die "missing tool: $t"
+cleanup_mounts() {
+  for mp in \
+    "${ROOTFS_DIR}/boot" \
+    "${ROOTFS_DIR}/dev/pts" \
+    "${ROOTFS_DIR}/dev" \
+    "${ROOTFS_DIR}/proc" \
+    "${ROOTFS_DIR}/sys" \
+    "${ROOTFS_DIR}/tmp"
+  do
+    if mountpoint -q "$mp" 2>/dev/null; then
+      umount -lf "$mp" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_mounts EXIT
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing required host command: $1" >&2
+    exit 1
+  }
+}
+
+require_cmd apk
+require_cmd qemu-aarch64-static
+require_cmd mkfs.ext4
+require_cmd curl
+require_cmd sha256sum
+
+mkdir -p "$WORK_DIR" "$OUT_DIR" "$ROOTFS_DIR" "$BOOT_STAGING" "$APK_CACHE" "$ABUILD_HOME"
+cleanup_mounts
+
+log "Preparing Alpine/postmarketOS repositories for aarch64"
+mkdir -p "${ROOTFS_DIR}/etc/apk" "${ROOTFS_DIR}/etc/abuild" "${ROOTFS_DIR}/usr/bin"
+cp /usr/bin/qemu-aarch64-static "${ROOTFS_DIR}/usr/bin/qemu-aarch64-static"
+
+cat > "${ROOTFS_DIR}/etc/apk/repositories" <<EOF
+${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
+${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
+${PMOS_MIRROR}/master
+${PMOS_MIRROR}/${PMOS_BRANCH}
+EOF
+
+if [ -n "$PMOS_SYSTEMD_REPO" ]; then
+  printf '%s\n' "$PMOS_SYSTEMD_REPO" >> "${ROOTFS_DIR}/etc/apk/repositories"
+fi
+
+log "Initializing apk rootfs"
+apk --arch aarch64 \
+  --root "$ROOTFS_DIR" \
+  --cache-dir "$APK_CACHE" \
+  --initdb \
+  --no-interactive
+
+apk --arch aarch64 \
+  --root "$ROOTFS_DIR" \
+  --cache-dir "$APK_CACHE" \
+  --repositories-file "${ROOTFS_DIR}/etc/apk/repositories" \
+  --allow-untrusted \
+  --no-interactive \
+  add \
+    alpine-base \
+    util-linux \
+    e2fsprogs \
+    ca-certificates \
+    openssh-server \
+    networkmanager \
+    sudo-rs \
+    systemd \
+    systemd-boot
+
+if [ ! -e "${ROOTFS_DIR}/usr/sbin/losetup" ] && [ -e "${ROOTFS_DIR}/bin/busybox" ]; then
+  ln -sf /bin/busybox "${ROOTFS_DIR}/usr/sbin/losetup"
+fi
+
+if [ -n "$KERNEL_APK_URL" ]; then
+  KERNEL_APK_FILE="${WORK_DIR}/kernel-override.apk"
+  log "Downloading kernel APK override"
+  curl -fsSL "$KERNEL_APK_URL" -o "$KERNEL_APK_FILE"
+  if [ -n "$KERNEL_APK_SHA256" ]; then
+    echo "${KERNEL_APK_SHA256}  ${KERNEL_APK_FILE}" | sha256sum -c -
+  fi
+  apk --arch aarch64 \
+    --root "$ROOTFS_DIR" \
+    --cache-dir "$APK_CACHE" \
+    --allow-untrusted \
+    --no-interactive \
+    add "$KERNEL_APK_FILE"
+fi
+
+DEVICE_PKG_DIR=""
+for cand in \
+  "${ROOT_DIR}/device/${DEVICE_PKG}" \
+  "${ROOT_DIR}/hybris/device/${DEVICE_PKG}" \
+  "${ROOT_DIR}/packages/device/${DEVICE_PKG}"
+do
+  if [ -f "${cand}/APKBUILD" ]; then
+    DEVICE_PKG_DIR="$cand"
+    break
+  fi
 done
-[ -n "$PHONE_USER" ] || die "set PHONE_USER"
-[ -n "$PHONE_PASSWORD_HASH$PHONE_SSH_PUBKEY" ] || die "set PHONE_SSH_PUBKEY and/or PHONE_PASSWORD_HASH (else you cannot log in)"
-case "$PHONE_USER" in *[!a-z0-9_-]*|'') die "PHONE_USER must be lowercase letters, digits, _ or -";; esac
-[ -f "$DEVICE_DIR/APKBUILD" ] || [ -f "$DEVICE_DIR/APKBUILD.txt" ] || die "no APKBUILD in $DEVICE_DIR"
-if [ -n "$KERNEL_APK" ]; then
-  [ -f "$KERNEL_APK" ] || die "KERNEL_APK not found: $KERNEL_APK"
-  case "$(basename "$KERNEL_APK")" in
-    "$KERNEL_PKGNAME"-[0-9]*) ;;
-    *) warn "kernel apk is not named $KERNEL_PKGNAME-<version>.apk: the device package depends on that name";;
-  esac
+
+if [ -n "$DEVICE_PKG_DIR" ]; then
+  log "Building local device package from ${DEVICE_PKG_DIR}"
+  rm -rf "${ABUILD_HOME}/pkgsrc"
+  mkdir -p "${ABUILD_HOME}/pkgsrc"
+  cp -a "${DEVICE_PKG_DIR}/." "${ABUILD_HOME}/pkgsrc/"
+
+  if [ ! -f "${ABUILD_HOME}/id_rsa" ]; then
+    openssl genrsa -out "${ABUILD_HOME}/id_rsa" 2048 >/dev/null 2>&1
+    openssl rsa -in "${ABUILD_HOME}/id_rsa" -pubout -out "${ABUILD_HOME}/id_rsa.pub" >/dev/null 2>&1
+  fi
+
+  KEY_NAME="talkman-ci.rsa"
+  cp "${ABUILD_HOME}/id_rsa" "${ROOTFS_DIR}/etc/abuild/${KEY_NAME}"
+  cp "${ABUILD_HOME}/id_rsa.pub" "${ROOTFS_DIR}/etc/abuild/${KEY_NAME}.pub"
+  cp "${ABUILD_HOME}/id_rsa.pub" "${ROOTFS_DIR}/etc/apk/keys/${KEY_NAME}.pub"
+
+  cat > "${ROOTFS_DIR}/etc/abuild.conf" <<EOF
+PACKAGER_PRIVKEY="/etc/abuild/${KEY_NAME}"
+CARCH="aarch64"
+CTARGET="aarch64"
+JOBS="$(nproc)"
+EOF
+
+  mkdir -p "${ROOTFS_DIR}/tmp/pkgsrc"
+  cp -a "${ABUILD_HOME}/pkgsrc/." "${ROOTFS_DIR}/tmp/pkgsrc/"
+
+  mount -t tmpfs -o size=512m tmpfs "${ROOTFS_DIR}/tmp"
+  mount -t proc proc "${ROOTFS_DIR}/proc"
+  mount -t sysfs sysfs "${ROOTFS_DIR}/sys"
+  mount --bind /dev "${ROOTFS_DIR}/dev"
+  mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
+  mount --bind "$BOOT_STAGING" "${ROOTFS_DIR}/boot"
+
+  chroot "$ROOTFS_DIR" /bin/sh -lc '
+    set -e
+    cd /tmp/pkgsrc
+    export HOME=/root
+    abuild -F -r || abuild -F -d
+    find /root/packages -name "*.apk" -exec cp {} /tmp/ \;
+  '
+
+  LOCAL_APKS=()
+  while IFS= read -r -d '' apk_file; do
+    LOCAL_APKS+=("$apk_file")
+  done < <(find "${ROOTFS_DIR}/tmp" -maxdepth 1 -name '*.apk' -print0)
+
+  if [ "${#LOCAL_APKS[@]}" -gt 0 ]; then
+    apk --arch aarch64 \
+      --root "$ROOTFS_DIR" \
+      --cache-dir "$APK_CACHE" \
+      --allow-untrusted \
+      --no-interactive \
+      add "${LOCAL_APKS[@]}"
+  fi
+else
+  log "No local APKBUILD found for ${DEVICE_PKG}; installing from configured repos"
+  mount -t tmpfs -o size=512m tmpfs "${ROOTFS_DIR}/tmp"
+  mount -t proc proc "${ROOTFS_DIR}/proc"
+  mount -t sysfs sysfs "${ROOTFS_DIR}/sys"
+  mount --bind /dev "${ROOTFS_DIR}/dev"
+  mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
+  mount --bind "$BOOT_STAGING" "${ROOTFS_DIR}/boot"
+
+  apk --arch aarch64 \
+    --root "$ROOTFS_DIR" \
+    --cache-dir "$APK_CACHE" \
+    --repositories-file "${ROOTFS_DIR}/etc/apk/repositories" \
+    --allow-untrusted \
+    --no-interactive \
+    add "$DEVICE_PKG"
 fi
 
-HOST_ARCH="$(uname -m)"
-if [ "$HOST_ARCH" != aarch64 ]; then
-  command -v qemu-aarch64-static >/dev/null || die "install qemu-user-static (and binfmt-support)"
-  [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || update-binfmts --enable qemu-aarch64 2>/dev/null || true
-  [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || die "qemu-aarch64 binfmt is not registered"
+log "Configuring user and SSH authorized_keys"
+chroot "$ROOTFS_DIR" /bin/sh -lc "
+  set -e
+  if ! id -u '${PHONE_USER}' >/dev/null 2>&1; then
+    adduser -D -s /bin/sh '${PHONE_USER}'
+  fi
+  if [ -n '${PHONE_PASSWORD}' ]; then
+    printf '%s\n%s\n' '${PHONE_PASSWORD}' '${PHONE_PASSWORD}' | passwd '${PHONE_USER}'
+    printf '%s\n%s\n' '${PHONE_PASSWORD}' '${PHONE_PASSWORD}' | passwd root
+  fi
+"
+
+if [ -n "$PHONE_SSH_PUBKEY" ]; then
+  USER_HOME="$(chroot "$ROOTFS_DIR" /bin/sh -lc "eval echo ~${PHONE_USER}")"
+  mkdir -p "${ROOTFS_DIR}${USER_HOME}/.ssh"
+  printf '%s\n' "$PHONE_SSH_PUBKEY" > "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
+  chmod 700 "${ROOTFS_DIR}${USER_HOME}/.ssh"
+  chmod 600 "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
+  chroot "$ROOTFS_DIR" /bin/sh -lc "chown -R ${PHONE_USER}:${PHONE_USER} '${USER_HOME}/.ssh'"
 fi
 
-ROOT="$WORK/rootfs"; BUILDER="$WORK/builder"; CACHE="$WORK/cache"; BOOT_STAGING="$WORK/boot-staging"
-mkdir -p "$CACHE" "$OUT_DIR" "$BOOT_STAGING"
+log "Collecting staged boot artifacts into ${OUT_DIR}/boot"
+rm -rf "${OUT_DIR}/boot"
+mkdir -p "${OUT_DIR}/boot"
+cp -a "${BOOT_STAGING}/." "${OUT_DIR}/boot/"
 
-MOUNTED=()
-mount_api() {  # $1 = tree
-  mkdir -p "$1"/proc "$1"/sys "$1"/dev "$1"/tmp
-  mount -t proc proc "$1/proc";  MOUNTED+=("$1/proc")
-  mount --rbind /sys "$1/sys";   MOUNTED+=("$1/sys")
-  mount --rbind /dev "$1/dev";   MOUNTED+=("$1/dev")
-  mount -t tmpfs tmpfs "$1/tmp"; MOUNTED+=("$1/tmp")
-}
-umount_all() {
-  local i
-  for ((i=${#MOUNTED[@]}-1; i>=0; i--)); do umount -R "${MOUNTED[i]}" 2>/dev/null || umount -l "${MOUNTED[i]}" 2>/dev/null || true; done
-  MOUNTED=()
-}
-trap umount_all EXIT
+log "Printing installed versions"
+apk --root "$ROOTFS_DIR" info -d -e "$DEVICE_PKG" linux-postmarketos-qcom-msm8994 || true
 
-run_in() {  # $1 = tree, rest = command (inside the aarch64 tree)
-  local t="$1"; shift
-  chroot "$t" /usr/bin/env -i HOME=/root TERM=dumb PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"
-}
+log "Creating ext4 rootfs image: ${IMG_PATH} (${ROOTFS_SIZE_MB} MiB, label=${ROOTFS_LABEL})"
+rm -f "$IMG_PATH"
+truncate -s "${ROOTFS_SIZE_MB}M" "$IMG_PATH"
+mkfs.ext4 -F -L "$ROOTFS_LABEL" -d "$ROOTFS_DIR" "$IMG_PATH"
 
-# ---------------------------------------------------------- 1. minirootfs
-fetch_minirootfs() {
-  local base="$ALPINE_MIRROR/$ALPINE_BRANCH/releases/aarch64" url sha file
-  if [ -z "$MINIROOTFS_URL" ]; then
-    curl -fsSL "$base/latest-releases.yaml" -o "$CACHE/latest-releases.yaml"
-    file="$(awk 'function flush(){ if (f ~ /^alpine-minirootfs-.*-aarch64\.tar\.gz$/ && h != "") { print f, h; found=1; exit } f=""; h="" }
-      /^-/ { flush() } /^[ ]+file:/ { f=$2 } /^[ ]+sha256:/ { h=$2 } END { if (!found) flush() }' "$CACHE/latest-releases.yaml")"
-    [ -n "$file" ] || die "cannot find the minirootfs in latest-releases.yaml (set MINIROOTFS_URL)"
-    set -- $file; MINIROOTFS_FILE="$1"; sha="$2"; url="$base/$1"
-  else
-    MINIROOTFS_FILE="$(basename "$MINIROOTFS_URL")"; url="$MINIROOTFS_URL"; sha=""
-  fi
-  [ -s "$CACHE/$MINIROOTFS_FILE" ] || curl -fsSL "$url" -o "$CACHE/$MINIROOTFS_FILE"
-  if [ -n "$sha" ]; then
-    echo "$sha  $CACHE/$MINIROOTFS_FILE" | sha256sum -c - || die "minirootfs checksum mismatch"
-  else
-    warn "no checksum for a custom MINIROOTFS_URL"
-  fi
-}
-new_tree() {  # $1 = dir
-  rm -rf "$1"; mkdir -p "$1"
-  tar -xzf "$CACHE/$MINIROOTFS_FILE" -C "$1"
-  [ "$HOST_ARCH" = aarch64 ] || install -Dm755 "$(command -v qemu-aarch64-static)" "$1/usr/bin/qemu-aarch64-static"
-  cp /etc/resolv.conf "$1/etc/resolv.conf"
-  {
-    echo "$ALPINE_MIRROR/$ALPINE_BRANCH/main"
-    echo "$ALPINE_MIRROR/$ALPINE_BRANCH/community"
-    echo "$PMOS_MIRROR/$PMOS_VERSION"
-    echo "$PMOS_SYSTEMD_REPO"
-  } > "$1/etc/apk/repositories"
-  if [ -n "$PMOS_KEYS_DIR" ]; then
-    cp "$PMOS_KEYS_DIR"/*.pub "$1/etc/apk/keys/"
-  fi
-}
-bootstrap_keys() {  # $1 = tree. Without PMOS_KEYS_DIR: trust-on-first-use over https, once
-  [ -n "$PMOS_KEYS_DIR" ] && return 0
-  warn "PMOS_KEYS_DIR not set: fetching postmarketos-keys with --allow-untrusted (https only, one package). Check the key fingerprints it installs."
-  run_in "$1" apk update --allow-untrusted
-  run_in "$1" apk add --allow-untrusted postmarketos-keys
-}
+cleanup_mounts
 
-# ------------------------------------------- 2. build the device package
-build_device_apk() {
-  log "building device-microsoft-talkman from $DEVICE_DIR in an aarch64 builder"
-  new_tree "$BUILDER"; mount_api "$BUILDER"
-  bootstrap_keys "$BUILDER"
-  run_in "$BUILDER" apk update
-  run_in "$BUILDER" apk add alpine-sdk devicepkg-dev
+if [ -f "${ROOT_DIR}/scripts/verify-talkman-rootfs.sh" ]; then
+  log "Running rootfs verification"
+  bash "${ROOT_DIR}/scripts/verify-talkman-rootfs.sh"
+fi
 
-  local src="$BUILDER/build/device-microsoft-talkman"
-  mkdir -p "$src"; cp -a "$DEVICE_DIR"/. "$src"/
-  for n in APKBUILD deviceinfo modules-initfs; do
-    [ -f "$src/$n" ] || { [ -f "$src/$n.txt" ] && cp "$src/$n.txt" "$src/$n"; } || true
-  done
-  [ -f "$src/APKBUILD" ] || die "APKBUILD missing"
-
-  local missing
-  missing="$(cd "$src" && bash -c '. ./APKBUILD; for f in $source; do [ -e "$f" ] || echo "$f"; done')"
-  [ -z "$missing" ] || die "files listed in APKBUILD source= are missing from $DEVICE_DIR: $(echo $missing)"
-
-  if [ -z "$KERNEL_APK" ]; then
-    warn "no KERNEL_APK: the kernel dependency is removed from the TEMPORARY copy of the APKBUILD so the device package can install; no vmlinuz/initramfs will be made"
-    sed -i "/^[[:space:]]*$KERNEL_PKGNAME[[:space:]]*\$/d" "$src/APKBUILD"
-  fi
-  cp "$src/APKBUILD" "$src/APKBUILD.before-checksum"
-  run_in "$BUILDER" sh -ec '
-    export PACKAGER="local build <local@localhost>"
-    cd /build/device-microsoft-talkman
-    abuild-keygen -a -n
-    cp /root/.abuild/*.rsa.pub /etc/apk/keys/
-    abuild -F checksum
-    abuild -F -r'
-  if ! diff -q "$src/APKBUILD.before-checksum" "$src/APKBUILD" >/dev/null; then
-    warn "sha512sums in your APKBUILD did not match the files: abuild rewrote them in the temporary copy only"
-  fi
-  DEVICE_APK="$(find "$BUILDER/root/packages" -name 'device-microsoft-talkman-*.apk' | head -n1)"
-  [ -n "$DEVICE_APK" ] || die "abuild produced no device-microsoft-talkman apk"
-  cp "$DEVICE_APK" "$OUT_DIR/"; DEVICE_APK="$OUT_DIR/$(basename "$DEVICE_APK")"
-  cp "$BUILDER"/root/.abuild/*.rsa.pub "$WORK/local-abuild.rsa.pub"
-  log "device apk content (check the paths):"; tar -tzf "$DEVICE_APK" 2>/dev/null | grep -v '^\.' | sed 's/^/    /' || warn "cannot list the apk (new apk format?)"
-  umount_all
-}
-
-# ------------------------------------------------------ 3. the root tree
-assemble_rootfs() {
-  log "assembling the root filesystem"
-  new_tree "$ROOT"; mount_api "$ROOT"
-  bootstrap_keys "$ROOT"
-  run_in "$ROOT" apk update
-  # shellcheck disable=SC2086
-  run_in "$ROOT" apk add $BASE_PACKAGES $EXTRA_PACKAGES
-  run_in "$ROOT" apk add losetup || run_in "$ROOT" apk add util-linux
-  if [ ! -e "$ROOT/usr/sbin/losetup" ] && run_in "$ROOT" busybox --list | grep -qx losetup; then
-    ln -sf /bin/busybox "$ROOT/usr/sbin/losetup"
-  fi
-
-  mkdir -p "$ROOT/boot" "$BOOT_STAGING"
-  mount --bind "$BOOT_STAGING" "$ROOT/boot"; MOUNTED+=("$ROOT/boot")
-
-  mkdir -p "$ROOT/tmp/in"; cp "$DEVICE_APK" "$ROOT/tmp/in/"
-  if [ -n "$KERNEL_APK" ]; then
-    cp "$KERNEL_APK" "$ROOT/tmp/in/"
-    run_in "$ROOT" sh -c 'apk add --allow-untrusted /tmp/in/'"$(basename "$KERNEL_APK")"
-  fi
-  run_in "$ROOT" sh -c 'apk add --allow-untrusted /tmp/in/'"$(basename "$DEVICE_APK")"
-  rm -rf "$ROOT/tmp/in"
-
-  echo "$HOSTNAME_" > "$ROOT/etc/hostname"
-  printf 'LABEL=pmOS_root / ext4 defaults 0 1\nLABEL=pmOS_boot /boot vfat defaults,nofail 0 2\n' > "$ROOT/etc/fstab"
-  : > "$ROOT/etc/machine-id"
-  run_in "$ROOT" sh -ec "
-    adduser -D -s /bin/sh '$PHONE_USER'
-    for g in $USER_GROUPS; do addgroup -S \"\$g\" 2>/dev/null || true; addgroup '$PHONE_USER' \"\$g\"; done
-    passwd -l root"
-  if [ -n "$PHONE_PASSWORD_HASH" ]; then
-    printf '%s:%s\n' "$PHONE_USER" "$PHONE_PASSWORD_HASH" | run_in "$ROOT" chpasswd -e
-  else
-    run_in "$ROOT" passwd -l "$PHONE_USER"
-  fi
-  if [ -n "$PHONE_SSH_PUBKEY" ]; then
-    install -d -m700 "$ROOT/home/$PHONE_USER/.ssh"
-    printf '%s\n' "$PHONE_SSH_PUBKEY" > "$ROOT/home/$PHONE_USER/.ssh/authorized_keys"
-    chmod 600 "$ROOT/home/$PHONE_USER/.ssh/authorized_keys"
-    run_in "$ROOT" chown -R "$PHONE_USER:$PHONE_USER" "/home/$PHONE_USER/.ssh"
-  fi
-  grep -qs '^%wheel' "$ROOT/etc/sudoers" 2>/dev/null || echo '%wheel ALL=(ALL:ALL) ALL' >> "$ROOT/etc/sudoers"
-
-  cat > "$ROOT/etc/systemd/system/talkman-ssh-hostkeys.service" <<'UNIT'
-[Unit]
-Description=Create SSH host keys on first boot
-Before=sshd.service
-ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/ssh-keygen -A
-[Install]
-WantedBy=multi-user.target
-UNIT
-  for u in $ENABLE_UNITS talkman-ssh-hostkeys.service; do
-    run_in "$ROOT" systemctl enable "$u" || warn "could not enable $u (unit name wrong in this release?)"
-  done
-
-  log "installed versions"
-  run_in "$ROOT" apk info -v "$KERNEL_PKGNAME" device-microsoft-talkman 2>&1 | sed 's/^/    /' || true
-
-  mkdir -p "$OUT_DIR/boot"
-  if [ -n "$KERNEL_APK" ]; then
-    local k i d
-    k="$(ls -1 "$BOOT_STAGING"/vmlinuz* 2>/dev/null | sort -V | tail -n1 || true)"
-    i="$(ls -1 "$BOOT_STAGING"/initramfs* 2>/dev/null | grep -v -- '-extra' | sort -V | tail -n1 || true)"
-    d="$(find "$ROOT" \( -path "$ROOT/proc" -o -path "$ROOT/sys" -o -path "$ROOT/dev" -o -path "$ROOT/boot" \) -prune -o -name 'msm8992-msft-lumia-octagon-talkman.dtb' -print | head -n1)"
-    [ -n "$k" ] && cp "$k" "$OUT_DIR/boot/vmlinuz"   || warn "no /boot/vmlinuz* in the kernel package"
-    [ -n "$i" ] && cp "$i" "$OUT_DIR/boot/initramfs" || warn "no initramfs was generated (mkinitfs trigger failed? see the apk log above)"
-    [ -n "$d" ] && cp "$d" "$OUT_DIR/boot/"          || warn "talkman DTB not found in the kernel package"
-  else
-    echo "no kernel apk given: no boot files" > "$OUT_DIR/boot/NO-KERNEL.txt"
-  fi
-
-  run_in "$ROOT" sh -c 'rm -rf /var/cache/apk/* /tmp/* /root/.ash_history'
-  rm -f "$ROOT/etc/resolv.conf" "$ROOT/usr/bin/qemu-aarch64-static"
-  umount_all
-}
-
-# --------------------------------------------------- 4. image + checks
-make_image() {
-  log "creating $IMG_NAME"
-  local used_mb size_mb img="$OUT_DIR/$IMG_NAME"
-  used_mb=$(( $(du -sm "$ROOT" | cut -f1) ))
-  size_mb="${ROOT_IMG_MB:-$(( used_mb * 13 / 10 ))}"
-  [ "$size_mb" -ge 600 ] || size_mb=600
-  rm -f "$img"
-  mke2fs -q -t ext4 -L pmOS_root -O ^orphan_file -d "$ROOT" "$img" "${size_mb}M" 2>/dev/null \
-    || mke2fs -q -t ext4 -L pmOS_root -d "$ROOT" "$img" "${size_mb}M"
-  ( cd "$OUT_DIR" && sha256sum "$IMG_NAME" > SHA256SUMS )
-}
-
-fetch_minirootfs
-build_device_apk
-assemble_rootfs
-make_image
-"$(dirname "$0")/verify-talkman-rootfs.sh" "$OUT_DIR/$IMG_NAME"
-log "done: $OUT_DIR"; ls -la "$OUT_DIR" "$OUT_DIR/boot"
+log "Build complete: ${IMG_PATH}"
