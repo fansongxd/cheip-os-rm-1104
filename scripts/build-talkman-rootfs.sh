@@ -54,6 +54,37 @@ require_cmd() {
   }
 }
 
+bootstrap_host_apk() {
+  if command -v apk >/dev/null 2>&1; then
+    return 0
+  fi
+  require_cmd tar
+  require_cmd curl
+  local host_arch tarball tmp_dir
+  host_arch="$(uname -m)"
+  case "$host_arch" in
+    x86_64|aarch64) ;;
+    *)
+      echo "Unsupported host architecture for apk bootstrap: ${host_arch}" >&2
+      exit 1
+      ;;
+  esac
+  log "Host apk not found; bootstrapping apk.static for ${host_arch}"
+  tmp_dir="$(mktemp -d)"
+  tarball="$(curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/latest-releases.yaml" \
+    | awk "/file: alpine-minirootfs-.*-${host_arch}\\.tar\\.gz/{print \$2; exit}")"
+  if [ -z "$tarball" ]; then
+    rm -rf "$tmp_dir"
+    echo "Failed to resolve Alpine minirootfs tarball for ${host_arch}" >&2
+    exit 1
+  fi
+  curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/${tarball}" -o "${tmp_dir}/rootfs.tar.gz"
+  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$tmp_dir" "sbin/apk.static"
+  install -m 0755 "${tmp_dir}/sbin/apk.static" /usr/local/bin/apk
+  rm -rf "$tmp_dir"
+}
+
+bootstrap_host_apk
 require_cmd apk
 require_cmd qemu-aarch64-static
 require_cmd mkfs.ext4
