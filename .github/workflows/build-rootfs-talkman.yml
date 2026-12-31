@@ -78,6 +78,8 @@ jobs:
           PHONE_SSH_PUBKEY: ${{ inputs.phone_ssh_pubkey }}
           PHONE_PASSWORD_HASH: ${{ secrets.PHONE_PASSWORD_HASH }}
           DEVICE_DIR: device-microsoft-talkman
+          PMOS_MIRROR: "http://mirror.postmarketos.org/postmarketos"
+          PMOS_SYSTEMD_REPO: "http://mirror.postmarketos.org/postmarketos/extra-repos/systemd/v26.06"
           OUT_DIR: ${{ github.workspace }}/out
           WORK: ${{ runner.temp }}/talkman-work
         run: sudo -E bash scripts/build-talkman-rootfs.sh
