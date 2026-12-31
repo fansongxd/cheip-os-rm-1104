@@ -25,6 +25,7 @@ ROOTFS_DIR="${WORK_DIR}/rootfs"
 BOOT_STAGING="${WORK_DIR}/boot-staging"
 APK_CACHE="${WORK_DIR}/apk-cache"
 ABUILD_HOME="${WORK_DIR}/abuild"
+HOST_ALPINE_DIR="${WORK_DIR}/alpine-host"
 IMG_PATH="${OUT_DIR}/microsoft-talkman-root.img"
 
 log() {
@@ -38,7 +39,10 @@ cleanup_mounts() {
     "${ROOTFS_DIR}/dev" \
     "${ROOTFS_DIR}/proc" \
     "${ROOTFS_DIR}/sys" \
-    "${ROOTFS_DIR}/tmp"
+    "${ROOTFS_DIR}/tmp" \
+    "${HOST_ALPINE_DIR}/host-work" \
+    "${HOST_ALPINE_DIR}/proc" \
+    "${HOST_ALPINE_DIR}/dev"
   do
     if mountpoint -q "$mp" 2>/dev/null; then
       umount -lf "$mp" 2>/dev/null || true
@@ -54,15 +58,42 @@ require_cmd() {
   }
 }
 
+run_apk() {
+  if [ "${USE_CHROOT_APK:-0}" = "1" ]; then
+    mkdir -p "${HOST_ALPINE_DIR}/host-work" "${HOST_ALPINE_DIR}/proc" "${HOST_ALPINE_DIR}/dev"
+    mountpoint -q "${HOST_ALPINE_DIR}/host-work" || mount --bind "$WORK_DIR" "${HOST_ALPINE_DIR}/host-work"
+    mountpoint -q "${HOST_ALPINE_DIR}/proc" || mount -t proc proc "${HOST_ALPINE_DIR}/proc"
+    mountpoint -q "${HOST_ALPINE_DIR}/dev" || mount --bind /dev "${HOST_ALPINE_DIR}/dev"
+
+    local args=() a mapped
+    for a in "$@"; do
+      case "$a" in
+        "${WORK_DIR}"*)
+          mapped="/host-work${a#${WORK_DIR}}"
+          args+=("$mapped")
+          ;;
+        *)
+          args+=("$a")
+          ;;
+      esac
+    done
+    chroot "$HOST_ALPINE_DIR" /bin/apk "${args[@]}"
+  else
+    apk "$@"
+  fi
+}
+
 bootstrap_host_apk() {
   if command -v apk >/dev/null 2>&1; then
+    USE_CHROOT_APK=0
     return 0
   fi
 
   if command -v apt-get >/dev/null 2>&1; then
     log "Host apk not found; trying apt-get install apk-tools"
-    if apt-get update -qq && apt-get install -y --no-install-recommends apk-tools >/dev/null 2>&1; then
+    if apt-get update -qq && apt-get install -y --no-install-recommends apk-tools; then
       if command -v apk >/dev/null 2>&1; then
+        USE_CHROOT_APK=0
         return 0
       fi
     fi
@@ -70,7 +101,7 @@ bootstrap_host_apk() {
 
   require_cmd tar
   require_cmd curl
-  local host_arch tarball tmp_dir extracted_bin
+  local host_arch tarball tmp_dir
   host_arch="$(uname -m)"
   case "$host_arch" in
     x86_64|aarch64) ;;
@@ -80,7 +111,9 @@ bootstrap_host_apk() {
       ;;
   esac
 
-  log "Bootstrapping apk binary from Alpine minirootfs for ${host_arch}"
+  log "Bootstrapping Alpine minirootfs chroot for apk on ${host_arch}"
+  rm -rf "$HOST_ALPINE_DIR"
+  mkdir -p "$HOST_ALPINE_DIR"
   tmp_dir="$(mktemp -d)"
   tarball="$(curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/latest-releases.yaml" \
     | awk "/file: alpine-minirootfs-.*-${host_arch}\\.tar\\.gz/{print \$2; exit}")"
@@ -91,24 +124,19 @@ bootstrap_host_apk() {
   fi
 
   curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/${tarball}" -o "${tmp_dir}/rootfs.tar.gz"
-  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$tmp_dir" \
-    --wildcards \
-    '*sbin/apk.static' '*bin/apk' '*apk.static' 2>/dev/null || true
+  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$HOST_ALPINE_DIR"
+  rm -rf "$tmp_dir"
 
-  extracted_bin="$(find "$tmp_dir" -type f \( -name 'apk.static' -o -name 'apk' \) | head -n 1 || true)"
-  if [ -z "$extracted_bin" ]; then
-    tar -tzf "${tmp_dir}/rootfs.tar.gz" | grep -E 'apk' | head -n 20 >&2 || true
-    rm -rf "$tmp_dir"
-    echo "Failed to locate apk binary inside minirootfs archive" >&2
+  if [ ! -x "${HOST_ALPINE_DIR}/bin/apk" ]; then
+    echo "Failed to locate /bin/apk inside extracted Alpine minirootfs" >&2
     exit 1
   fi
 
-  install -m 0755 "$extracted_bin" /usr/local/bin/apk
-  rm -rf "$tmp_dir"
+  USE_CHROOT_APK=1
 }
 
+USE_CHROOT_APK=0
 bootstrap_host_apk
-require_cmd apk
 require_cmd qemu-aarch64-static
 require_cmd mkfs.ext4
 require_cmd curl
@@ -133,13 +161,13 @@ if [ -n "$PMOS_SYSTEMD_REPO" ]; then
 fi
 
 log "Initializing apk rootfs"
-apk --arch aarch64 \
+run_apk --arch aarch64 \
   --root "$ROOTFS_DIR" \
   --cache-dir "$APK_CACHE" \
   --initdb \
   --no-interactive
 
-apk --arch aarch64 \
+run_apk --arch aarch64 \
   --root "$ROOTFS_DIR" \
   --cache-dir "$APK_CACHE" \
   --repositories-file "${ROOTFS_DIR}/etc/apk/repositories" \
@@ -167,7 +195,7 @@ if [ -n "$KERNEL_APK_URL" ]; then
   if [ -n "$KERNEL_APK_SHA256" ]; then
     echo "${KERNEL_APK_SHA256}  ${KERNEL_APK_FILE}" | sha256sum -c -
   fi
-  apk --arch aarch64 \
+  run_apk --arch aarch64 \
     --root "$ROOTFS_DIR" \
     --cache-dir "$APK_CACHE" \
     --allow-untrusted \
@@ -234,7 +262,7 @@ EOF
   done < <(find "${ROOTFS_DIR}/tmp" -maxdepth 1 -name '*.apk' -print0)
 
   if [ "${#LOCAL_APKS[@]}" -gt 0 ]; then
-    apk --arch aarch64 \
+    run_apk --arch aarch64 \
       --root "$ROOTFS_DIR" \
       --cache-dir "$APK_CACHE" \
       --allow-untrusted \
@@ -250,7 +278,7 @@ else
   mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
   mount --bind "$BOOT_STAGING" "${ROOTFS_DIR}/boot"
 
-  apk --arch aarch64 \
+  run_apk --arch aarch64 \
     --root "$ROOTFS_DIR" \
     --cache-dir "$APK_CACHE" \
     --repositories-file "${ROOTFS_DIR}/etc/apk/repositories" \
@@ -286,7 +314,7 @@ mkdir -p "${OUT_DIR}/boot"
 cp -a "${BOOT_STAGING}/." "${OUT_DIR}/boot/"
 
 log "Printing installed versions"
-apk --root "$ROOTFS_DIR" info -d -e "$DEVICE_PKG" linux-postmarketos-qcom-msm8994 || true
+run_apk --root "$ROOTFS_DIR" info -d -e "$DEVICE_PKG" linux-postmarketos-qcom-msm8994 || true
 
 log "Creating ext4 rootfs image: ${IMG_PATH} (${ROOTFS_SIZE_MB} MiB, label=${ROOTFS_LABEL})"
 rm -f "$IMG_PATH"
