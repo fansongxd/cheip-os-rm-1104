@@ -63,7 +63,6 @@ mount_api() {
 
 install_unshare_fallback() {
   local t="$1"
-  # Workaround for GitHub Actions containers where Alpine/BusyBox unshare returns EINVAL inside qemu chroot
   if [ -e "$t/sbin/unshare" ] && [ ! -e "$t/sbin/unshare.real" ]; then
     mv "$t/sbin/unshare" "$t/sbin/unshare.real"
     cat > "$t/sbin/unshare" <<'SHIM'
@@ -71,7 +70,6 @@ install_unshare_fallback() {
 if /sbin/unshare.real "$@"; then
   exit 0
 fi
-# Strip leading unshare flags (-m, -u, -i, -n, -p, -r, -f, --mount, --uts, --ipc, --net, --pid, --fork, --map-root-user)
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -235,8 +233,13 @@ if [ -n "$DEVICE_PKG_DIR" ]; then
   cp "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa.pub" "${BUILDER_DIR}/etc/apk/keys/"
   printf 'PACKAGER="ci <ci@localhost>"\nPACKAGER_PRIVKEY="/etc/abuild/talkman-ci.rsa"\nCARCH="aarch64"\n' > "${BUILDER_DIR}/etc/abuild.conf"
 
-  chroot "$BUILDER_DIR" /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-    /bin/sh -ec 'cd /build/pkg && abuild -F checksum && abuild -F -d'
+  env -i chroot "$BUILDER_DIR" /bin/sh -ec '
+    export HOME=/root
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    cd /build/pkg
+    abuild -F checksum
+    abuild -F -d
+  '
   find "${BUILDER_DIR}/root/packages" -name "${DEVICE_PKG}-*.apk" -exec cp {} "${APK_IN}/" \;
   ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1 || die "abuild produced no ${DEVICE_PKG} apk"
   cleanup_mounts
