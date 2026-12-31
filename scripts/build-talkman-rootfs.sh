@@ -178,6 +178,10 @@ assemble_rootfs() {
   run_in "$ROOT" apk update
   # shellcheck disable=SC2086
   run_in "$ROOT" apk add $BASE_PACKAGES $EXTRA_PACKAGES
+  run_in "$ROOT" apk add losetup || run_in "$ROOT" apk add util-linux
+  if [ ! -e "$ROOT/usr/sbin/losetup" ] && run_in "$ROOT" busybox --list | grep -qx losetup; then
+    ln -sf /bin/busybox "$ROOT/usr/sbin/losetup"
+  fi
 
   mkdir -p "$ROOT/tmp/in"; cp "$DEVICE_APK" "$ROOT/tmp/in/"
   if [ -n "$KERNEL_APK" ]; then
