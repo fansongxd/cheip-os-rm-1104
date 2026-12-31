@@ -61,6 +61,31 @@ mount_api() {
   mount --make-rprivate "$t/dev" 2>/dev/null || true
 }
 
+install_unshare_fallback() {
+  local t="$1"
+  # Workaround for GitHub Actions containers where Alpine/BusyBox unshare returns EINVAL inside qemu chroot
+  if [ -e "$t/sbin/unshare" ] && [ ! -e "$t/sbin/unshare.real" ]; then
+    mv "$t/sbin/unshare" "$t/sbin/unshare.real"
+    cat > "$t/sbin/unshare" <<'SHIM'
+#!/bin/sh
+if /sbin/unshare.real "$@"; then
+  exit 0
+fi
+# Strip leading unshare flags (-m, -u, -i, -n, -p, -r, -f, --mount, --uts, --ipc, --net, --pid, --fork, --map-root-user)
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -*) shift ;;
+    *)  break ;;
+  esac
+done
+[ "$#" -gt 0 ] || exit 0
+exec "$@"
+SHIM
+    chmod 0755 "$t/sbin/unshare"
+  fi
+}
+
 APK_BIN=/sbin/apk
 run_apk() {
   if [ "${USE_CHROOT_APK:-0}" = "1" ]; then
@@ -114,6 +139,7 @@ bootstrap_host_apk() {
   tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$HOST_ALPINE_DIR"
   rm -rf "$tmp_dir"
   [ -f /etc/resolv.conf ] && cp /etc/resolv.conf "${HOST_ALPINE_DIR}/etc/resolv.conf"
+  install_unshare_fallback "$HOST_ALPINE_DIR"
 
   APK_BIN=""
   for p in /sbin/apk /usr/sbin/apk /bin/apk /usr/bin/apk; do
@@ -151,6 +177,12 @@ apk_add() {
     --repositories-file "$t/etc/apk/repositories" --allow-untrusted --no-interactive add "$@"
 }
 
+apk_add_noscripts() {
+  local t="$1"; shift
+  run_apk --arch aarch64 --root "$t" --cache-dir "$APK_CACHE" --initdb \
+    --repositories-file "$t/etc/apk/repositories" --allow-untrusted --no-interactive --no-scripts add "$@"
+}
+
 # ---------------------------------------------------------------- main
 USE_CHROOT_APK=0
 bootstrap_host_apk
@@ -186,7 +218,8 @@ done
 if [ -n "$DEVICE_PKG_DIR" ]; then
   log "Building ${DEVICE_PKG} from ${DEVICE_PKG_DIR} in a separate builder tree"
   prepare_tree "$BUILDER_DIR"
-  apk_add "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev
+  apk_add_noscripts "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev
+  install_unshare_fallback "$BUILDER_DIR"
   mount_api "$BUILDER_DIR"
 
   SRC="${BUILDER_DIR}/build/pkg"; mkdir -p "$SRC"; cp -a "${DEVICE_PKG_DIR}/." "$SRC/"
@@ -214,7 +247,8 @@ fi
 
 log "Preparing the root filesystem (Alpine ${ALPINE_BRANCH} + postmarketOS ${PMOS_BRANCH})"
 prepare_tree "$ROOTFS_DIR"
-apk_add "$ROOTFS_DIR" alpine-base util-linux e2fsprogs ca-certificates openssh-server networkmanager sudo-rs systemd systemd-boot
+apk_add_noscripts "$ROOTFS_DIR" alpine-base util-linux e2fsprogs ca-certificates openssh-server networkmanager sudo-rs systemd systemd-boot
+install_unshare_fallback "$ROOTFS_DIR"
 
 mount -o bind "$BOOT_STAGING" "${ROOTFS_DIR}/boot"; MOUNTED+=("${ROOTFS_DIR}/boot")
 mount_api "$ROOTFS_DIR"
