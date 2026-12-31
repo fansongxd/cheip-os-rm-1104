@@ -70,10 +70,11 @@ mkdir -p "$CACHE" "$OUT_DIR"
 
 MOUNTED=()
 mount_api() {  # $1 = tree
-  mkdir -p "$1"/proc "$1"/sys "$1"/dev
+  mkdir -p "$1"/proc "$1"/sys "$1"/dev "$1"/tmp
   mount -t proc proc "$1/proc";  MOUNTED+=("$1/proc")
   mount --rbind /sys "$1/sys";   MOUNTED+=("$1/sys")
   mount --rbind /dev "$1/dev";   MOUNTED+=("$1/dev")
+  mount -t tmpfs tmpfs "$1/tmp"; MOUNTED+=("$1/tmp")
 }
 umount_all() {
   local i
