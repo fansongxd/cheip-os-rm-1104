@@ -282,8 +282,9 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
         cp -a "${DEVICE_DIR}/usr/share"/. "${ROOTFS}/usr/share"/
     fi
     if [[ -f "${DEVICE_DIR}/deviceinfo" ]]; then
-        mkdir -p "${ROOTFS}/usr/share/deviceinfo"
+        mkdir -p "${ROOTFS}/usr/share/deviceinfo" "${ROOTFS}/etc/deviceinfo"
         cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/usr/share/deviceinfo/deviceinfo"
+        cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/etc/deviceinfo/deviceinfo"
     fi
 fi
 
@@ -449,5 +450,11 @@ if command -v zstd >/dev/null 2>&1; then
     log "Nén ảnh bằng zstd..."
     zstd -T0 -f "$IMG_PATH" -o "${IMG_PATH}.zst"
 fi
+
+COMPAT_IMG_PATH="${OUT_DIR}/microsoft-talkman-root.img"
+if [[ "$IMG_PATH" != "$COMPAT_IMG_PATH" ]]; then
+    cp -f "$IMG_PATH" "$COMPAT_IMG_PATH"
+fi
+( cd "$OUT_DIR" && sha256sum "$(basename "$IMG_PATH")" "$(basename "$COMPAT_IMG_PATH")" > SHA256SUMS )
 
 log "Hoàn tất! Ảnh rootfs: ${IMG_PATH}"
