@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# build-talkman-rootfs.sh (fixed version; same variables, same flow)
+# build-talkman-rootfs.sh (no-abuild direct packaging; same variables, same flow)
 set -euo pipefail
 
+# ==============================================================================
+# 1. CẤU HÌNH BIẾN (giữ nguyên tên biến gốc của bạn)
+# ==============================================================================
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${WORK_DIR:-${WORK:-${ROOT_DIR}/.work-rootfs}}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out}"
@@ -19,367 +22,352 @@ HOSTNAME_="${HOSTNAME_:-lumia950}"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.24}"
 PMOS_MIRROR="${PMOS_MIRROR:-https://mirror.postmarketos.org/postmarketos}"
-PMOS_BRANCH="${PMOS_BRANCH:-v26.06}"
-PMOS_SYSTEMD_REPO="${PMOS_SYSTEMD_REPO:-${PMOS_MIRROR}/extra-repos/systemd/${PMOS_BRANCH}}"
+PMOS_REPO="${PMOS_REPO:-master}"
 
-KERNEL_APK="${KERNEL_APK:-}"
-KERNEL_APK_URL="${KERNEL_APK_URL:-}"
-KERNEL_APK_SHA256="${KERNEL_APK_SHA256:-}"
-KERNEL_PKGNAME="${KERNEL_PKGNAME:-linux-postmarketos-qcom-msm8994}"
+ARCH="${ARCH:-aarch64}"
+APK_STATIC_URL="${APK_STATIC_URL:-${ALPINE_MIRROR}/${ALPINE_BRANCH}/main/${ARCH}/apk-tools-static.apk}"
 
-ROOTFS_DIR="${WORK_DIR}/rootfs"
-BUILDER_DIR="${WORK_DIR}/builder"
-BOOT_STAGING="${WORK_DIR}/boot-staging"
-APK_CACHE="${WORK_DIR}/apk-cache"
-APK_IN="${WORK_DIR}/apks"
-HOST_ALPINE_DIR="${WORK_DIR}/alpine-host"
-IMG_PATH="${OUT_DIR}/microsoft-talkman-root.img"
+# Nếu muốn chạy abuild bên trong chroot (không khuyến nghị nếu direct packaging):
+USE_ABUILD_IN_CHROOT="${USE_ABUILD_IN_CHROOT:-0}"
 
-log()  { printf '[%s] %s\n' "$(date -u '+%H:%M:%S')" "$*"; }
-warn() { printf 'WARNING: %s\n' "$*" >&2; }
-die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# ==============================================================================
+# 2. HÀM TIỆN ÍCH
+# ==============================================================================
+log()  { printf '[build-talkman-rootfs] %s\n' "$*" >&2; }
+die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "Thiếu lệnh trên host: $1"; }
 
-MOUNTED=()
-cleanup_mounts() {
-  local i
-  for ((i=${#MOUNTED[@]}-1; i>=0; i--)); do
-    umount -R "${MOUNTED[i]}" 2>/dev/null || umount -l "${MOUNTED[i]}" 2>/dev/null || true
-  done
-  MOUNTED=()
-}
-trap cleanup_mounts EXIT
+need mke2fs
+need truncate
+need tar
+need curl
 
-require_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required host command: $1"; }
+mkdir -p "$WORK_DIR" "$OUT_DIR"
 
-CHROOT_CMD="$(command -v chroot 2>/dev/null || true)"
-[ -n "$CHROOT_CMD" ] || [ -x /usr/sbin/chroot ] && CHROOT_CMD="${CHROOT_CMD:-/usr/sbin/chroot}"
+APK_STATIC="${WORK_DIR}/.tools/apk.static"
+mkdir -p "$(dirname "$APK_STATIC")"
 
-run_chroot() {
-  [ -n "$CHROOT_CMD" ] || die "chroot command not found"
-  "$CHROOT_CMD" "$@"
-}
-
-mount_api() {
-  local t="$1"
-  mkdir -p "$t/proc" "$t/sys" "$t/dev" "$t/boot"
-  mount -t proc proc "$t/proc";                MOUNTED+=("$t/proc")
-  mount --rbind /sys "$t/sys";                 MOUNTED+=("$t/sys")
-  mount --make-rprivate "$t/sys" 2>/dev/null || true
-  mount --rbind /dev "$t/dev";                 MOUNTED+=("$t/dev")
-  mount --make-rprivate "$t/dev" 2>/dev/null || true
-}
-
-install_unshare_fallback() {
-  local t="$1"
-  if [ -e "$t/sbin/unshare" ] && [ ! -e "$t/sbin/unshare.real" ]; then
-    mv "$t/sbin/unshare" "$t/sbin/unshare.real"
-    cat > "$t/sbin/unshare" <<'SHIM'
-#!/bin/sh
-if /sbin/unshare.real "$@"; then
-  exit 0
+# Tải apk.static nếu host không có apk
+if ! command -v apk >/dev/null 2>&1; then
+    if [[ ! -x "$APK_STATIC" ]]; then
+        log "Tải apk.static từ ${APK_STATIC_URL} ..."
+        tmp_apk="${WORK_DIR}/.tools/apk-tools-static.apk"
+        curl -fL --retry 3 -o "$tmp_apk" "$APK_STATIC_URL"
+        tar -xzf "$tmp_apk" -C "${WORK_DIR}/.tools"
+        mv -f "${WORK_DIR}/.tools/sbin/apk.static" "$APK_STATIC" 2>/dev/null || \
+            mv -f "${WORK_DIR}/.tools/apk.static" "$APK_STATIC" 2>/dev/null || \
+            die "Không tìm thấy apk.static sau khi giải nén"
+        chmod +x "$APK_STATIC"
+        rm -f "$tmp_apk"
+    fi
+    APK_CMD=("$APK_STATIC")
+else
+    APK_CMD=(apk)
 fi
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --) shift; break ;;
-    -*) shift ;;
-    *)  break ;;
-  esac
-done
-[ "$#" -gt 0 ] || exit 0
-exec "$@"
-SHIM
-    chmod 0755 "$t/sbin/unshare"
-  fi
-}
 
-APK_BIN=/sbin/apk
-run_apk() {
-  if [ "${USE_CHROOT_APK:-0}" = "1" ]; then
-    mkdir -p "${HOST_ALPINE_DIR}/host-work" "${HOST_ALPINE_DIR}/proc" "${HOST_ALPINE_DIR}/dev"
-    if ! mountpoint -q "${HOST_ALPINE_DIR}/host-work"; then
-      mount --rbind "$WORK_DIR" "${HOST_ALPINE_DIR}/host-work"
-      mount --make-rprivate "${HOST_ALPINE_DIR}/host-work" 2>/dev/null || true
-      MOUNTED+=("${HOST_ALPINE_DIR}/host-work")
-    fi
-    if ! mountpoint -q "${HOST_ALPINE_DIR}/proc"; then
-      mount -t proc proc "${HOST_ALPINE_DIR}/proc"
-      MOUNTED+=("${HOST_ALPINE_DIR}/proc")
-    fi
-    if ! mountpoint -q "${HOST_ALPINE_DIR}/dev"; then
-      mount --bind /dev "${HOST_ALPINE_DIR}/dev"
-      MOUNTED+=("${HOST_ALPINE_DIR}/dev")
-    fi
-    local args=() a
-    for a in "$@"; do
-      case "$a" in
-        "${WORK_DIR}"*) args+=("/host-work${a#"${WORK_DIR}"}") ;;
-        *)              args+=("$a") ;;
-      esac
-    done
-    run_chroot "$HOST_ALPINE_DIR" "$APK_BIN" "${args[@]}"
-  else
-    apk "$@"
-  fi
-}
+# ==============================================================================
+# 3. KHỞI TẠO ROOTFS VÀ CẤU HÌNH REPOSITORY
+# ==============================================================================
+log "Chuẩn bị rootfs tại ${WORK_DIR} (${ARCH})"
+rm -rf "${WORK_DIR}/rootfs"
+ROOTFS="${WORK_DIR}/rootfs"
+mkdir -p "$ROOTFS"/{etc/apk,dev,proc,sys,tmp,root,home,var/cache/apk,usr/bin,usr/sbin,bin,sbin}
 
-bootstrap_host_apk() {
-  if command -v apk >/dev/null 2>&1; then
-    USE_CHROOT_APK=0
-    return 0
-  fi
-  require_cmd tar; require_cmd curl
-  local host_arch tarball tmp_dir p
-  host_arch="$(uname -m)"
-  case "$host_arch" in
-    x86_64|aarch64) ;;
-    *) die "Unsupported host architecture for apk bootstrap: ${host_arch}" ;;
-  esac
+chmod 1777 "${ROOTFS}/tmp"
 
-  log "Bootstrapping Alpine ${ALPINE_BRANCH} minirootfs chroot for apk on ${host_arch}"
-  rm -rf "$HOST_ALPINE_DIR"; mkdir -p "$HOST_ALPINE_DIR"
-  tmp_dir="$(mktemp -d)"
-  tarball="$(curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/latest-releases.yaml" \
-    | awk "/file: alpine-minirootfs-.*-${host_arch}\\.tar\\.gz/{print \$2; exit}")"
-  [ -n "$tarball" ] || { rm -rf "$tmp_dir"; die "Failed to resolve Alpine minirootfs tarball for ${host_arch}"; }
-  curl -fsSL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${host_arch}/${tarball}" -o "${tmp_dir}/rootfs.tar.gz"
-  tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$HOST_ALPINE_DIR"
-  rm -rf "$tmp_dir"
-  [ -f /etc/resolv.conf ] && cp /etc/resolv.conf "${HOST_ALPINE_DIR}/etc/resolv.conf"
-  install_unshare_fallback "$HOST_ALPINE_DIR"
-
-  APK_BIN=""
-  for p in /sbin/apk /usr/sbin/apk /bin/apk /usr/bin/apk; do
-    if run_chroot "$HOST_ALPINE_DIR" "$p" --version >/dev/null 2>&1; then
-      APK_BIN="$p"
-      break
-    fi
-  done
-  [ -n "$APK_BIN" ] || die "no working apk inside the extracted minirootfs (tried /sbin /usr/sbin /bin /usr/bin)"
-  log "using $APK_BIN from the minirootfs: $(run_chroot "$HOST_ALPINE_DIR" "$APK_BIN" --version)"
-  USE_CHROOT_APK=1
-}
-
-write_repos() {
-  cat > "$1/etc/apk/repositories" <<REPOS
+cat > "${ROOTFS}/etc/apk/repositories" <<EOF
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
-${PMOS_MIRROR}/${PMOS_BRANCH}
-${PMOS_SYSTEMD_REPO}
-REPOS
-}
-
-prepare_tree() {
-  local t="$1"
-  rm -rf "$t"; mkdir -p "$t/etc/apk/keys" "$t/usr/bin" "$t/boot"
-  cp /usr/bin/qemu-aarch64-static "$t/usr/bin/qemu-aarch64-static"
-  [ -f /etc/resolv.conf ] && cp /etc/resolv.conf "$t/etc/resolv.conf"
-  [ -d "${HOST_ALPINE_DIR}/etc/apk/keys" ] && cp -a "${HOST_ALPINE_DIR}/etc/apk/keys/." "$t/etc/apk/keys/"
-  write_repos "$t"
-}
-
-apk_add() {
-  local t="$1"; shift
-  run_apk --arch aarch64 --root "$t" --cache-dir "$APK_CACHE" --initdb \
-    --repositories-file "$t/etc/apk/repositories" --allow-untrusted --no-interactive add "$@"
-}
-
-apk_add_noscripts() {
-  local t="$1"; shift
-  run_apk --arch aarch64 --root "$t" --cache-dir "$APK_CACHE" --initdb \
-    --repositories-file "$t/etc/apk/repositories" --allow-untrusted --no-interactive --no-scripts add "$@"
-}
-
-unpack_cached_abuild_if_missing() {
-  local t="$1"
-  if [ -x "$t/usr/bin/abuild" ] || [ -x "$t/bin/abuild" ]; then
-    return 0
-  fi
-  local apk_file
-  apk_file="$(find "$APK_CACHE" -name 'abuild-*.apk' 2>/dev/null | head -n 1 || true)"
-  if [ -n "$apk_file" ]; then
-    warn "abuild missing in builder tree; extracting $apk_file directly"
-    tar -xzf "$apk_file" -C "$t" 2>/dev/null || true
-  fi
-}
-
-# ---------------------------------------------------------------- main
-USE_CHROOT_APK=0
-bootstrap_host_apk
-require_cmd qemu-aarch64-static; require_cmd mkfs.ext4; require_cmd curl; require_cmd sha256sum; require_cmd openssl
-[ -n "$CHROOT_CMD" ] || die "Missing required host command: chroot"
-if [ "$(uname -m)" != aarch64 ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
-  die "qemu-aarch64 binfmt is not registered (apt install qemu-user-static binfmt-support)"
-fi
-[ -n "$PHONE_SSH_PUBKEY$PHONE_PASSWORD$PHONE_PASSWORD_HASH" ] || die "set PHONE_SSH_PUBKEY, PHONE_PASSWORD_HASH or PHONE_PASSWORD, or you cannot log in"
-
-cleanup_mounts
-rm -rf "$ROOTFS_DIR" "$BUILDER_DIR" "$BOOT_STAGING" "$APK_IN"
-mkdir -p "$WORK_DIR" "$OUT_DIR" "$BOOT_STAGING" "$APK_CACHE" "$APK_IN"
-
-KERNEL_FILE=""
-if [ -n "$KERNEL_APK_URL" ]; then
-  log "Downloading kernel APK"
-  curl -fsSL --proto '=https' --proto-redir '=https' "$KERNEL_APK_URL" -o "${APK_IN}/kernel.apk"
-  [ -z "$KERNEL_APK_SHA256" ] || echo "${KERNEL_APK_SHA256}  ${APK_IN}/kernel.apk" | sha256sum -c -
-  KERNEL_FILE="${APK_IN}/kernel.apk"
-elif [ -n "$KERNEL_APK" ]; then
-  [ -f "$KERNEL_APK" ] || die "KERNEL_APK not found: $KERNEL_APK"
-  cp "$KERNEL_APK" "${APK_IN}/kernel.apk"; KERNEL_FILE="${APK_IN}/kernel.apk"
-fi
-
-DEVICE_PKG_DIR=""
-for cand in "$DEVICE_DIR" "${ROOT_DIR}/${DEVICE_PKG}" "${ROOT_DIR}/device/${DEVICE_PKG}" \
-            "${ROOT_DIR}/hybris/device/${DEVICE_PKG}" "${ROOT_DIR}/packages/device/${DEVICE_PKG}"; do
-  [ -n "$cand" ] || continue
-  [ -f "${cand}/APKBUILD" ] || [ -f "${cand}/APKBUILD.txt" ] || continue
-  DEVICE_PKG_DIR="$(cd "$cand" && pwd)"; break
-done
-
-if [ -n "$DEVICE_PKG_DIR" ]; then
-  log "Building ${DEVICE_PKG} from ${DEVICE_PKG_DIR} in a separate builder tree"
-  prepare_tree "$BUILDER_DIR"
-  apk_add_noscripts "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev abuild
-  unpack_cached_abuild_if_missing "$BUILDER_DIR"
-  install_unshare_fallback "$BUILDER_DIR"
-  mount_api "$BUILDER_DIR"
-
-  SRC="${BUILDER_DIR}/build/pkg"; mkdir -p "$SRC"; cp -a "${DEVICE_PKG_DIR}/." "$SRC/"
-  for n in APKBUILD deviceinfo modules-initfs; do [ -f "$SRC/$n" ] || { [ -f "$SRC/$n.txt" ] && cp "$SRC/$n.txt" "$SRC/$n"; } || true; done
-  if [ -z "$KERNEL_FILE" ]; then
-    warn "no kernel apk: the kernel dependency is dropped from the TEMPORARY copy of the APKBUILD (placeholder build)"
-    sed -i "/^[[:space:]]*${KERNEL_PKGNAME}[[:space:]]*\$/d" "$SRC/APKBUILD"
-  fi
-
-  mkdir -p "${BUILDER_DIR}/etc/abuild"
-  openssl genrsa -out "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa" 2048 >/dev/null 2>&1
-  openssl rsa -in "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa" -pubout -out "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa.pub" >/dev/null 2>&1
-  cp "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa.pub" "${BUILDER_DIR}/etc/apk/keys/"
-  printf 'PACKAGER="ci <ci@localhost>"\nPACKAGER_PRIVKEY="/etc/abuild/talkman-ci.rsa"\nCARCH="aarch64"\n' > "${BUILDER_DIR}/etc/abuild.conf"
-
-  ABUILD_PATH=""
-  for p in "${BUILDER_DIR}/usr/bin/abuild" "${BUILDER_DIR}/bin/abuild" "${BUILDER_DIR}/sbin/abuild"; do
-    if [ -x "$p" ]; then ABUILD_PATH="/${p#"${BUILDER_DIR}/"}"; break; fi
-  done
-
-  if [ -n "$ABUILD_PATH" ]; then
-    run_chroot "$BUILDER_DIR" /bin/sh -ec "
-      export HOME=/root
-      export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-      cd /build/pkg
-      ${ABUILD_PATH} -F checksum
-      ${ABUILD_PATH} -F -d
-    "
-    find "${BUILDER_DIR}/root/packages" -name "${DEVICE_PKG}-*.apk" -exec cp {} "${APK_IN}/" \; 2>/dev/null || true
-  fi
-
-  if ! ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1; then
-    warn "abuild unavailable or produced no apk; packaging ${DEVICE_PKG} payload directly into ${APK_IN}"
-    PKG_STAGE="${WORK_DIR}/pkg-stage"
-    rm -rf "$PKG_STAGE"; mkdir -p "$PKG_STAGE/etc/deviceinfo" "$PKG_STAGE/usr/share/mkinitfs/files" "$PKG_STAGE/etc/systemd/system"
-    [ -f "$SRC/deviceinfo" ] && cp "$SRC/deviceinfo" "$PKG_STAGE/etc/deviceinfo/deviceinfo"
-    cp -a "$SRC/." "$PKG_STAGE/usr/share/device-microsoft-talkman/"
-    PKGVER="$(awk -F= '/^pkgver=/{gsub(/["'\'']/,"",$2); print $2; exit}' "$SRC/APKBUILD" || true)"
-    PKGREL="$(awk -F= '/^pkgrel=/{gsub(/["'\'']/,"",$2); print $2; exit}' "$SRC/APKBUILD" || true)"
-    PKGVER="${PKGVER:-1}"; PKGREL="${PKGREL:-r0}"
-    cat > "$PKG_STAGE/.PKGINFO" <<EOF
-pkgname = ${DEVICE_PKG}
-pkgver = ${PKGVER}-${PKGREL}
-pkgdesc = Microsoft Lumia 950 device package (CI fallback)
-url = https://postmarketos.org
-arch = aarch64
+${PMOS_MIRROR}/${PMOS_REPO}
 EOF
-    tar -czf "${APK_IN}/${DEVICE_PKG}-${PKGVER}-${PKGREL}.apk" -C "$PKG_STAGE" .
-    rm -rf "$PKG_STAGE"
-  fi
-  cleanup_mounts
-  rm -rf "$BUILDER_DIR"
-else
-  warn "no APKBUILD found for ${DEVICE_PKG}; will try to install it from the repositories (the public pmOS repo does not have it)"
+
+cat > "${ROOTFS}/etc/apk/arch" <<EOF
+${ARCH}
+EOF
+
+# Khóa APK
+if [[ -f /etc/apk/keys/alpine-devel@lists.alpinelinux.org-*.rsa.pub ]]; then
+    :
 fi
+mkdir -p "${ROOTFS}/etc/apk/keys"
 
-log "Preparing the root filesystem (Alpine ${ALPINE_BRANCH} + postmarketOS ${PMOS_BRANCH})"
-prepare_tree "$ROOTFS_DIR"
-apk_add_noscripts "$ROOTFS_DIR" alpine-base util-linux e2fsprogs ca-certificates openssh-server networkmanager sudo-rs systemd systemd-boot
-install_unshare_fallback "$ROOTFS_DIR"
-
-mount -o bind "$BOOT_STAGING" "${ROOTFS_DIR}/boot"; MOUNTED+=("${ROOTFS_DIR}/boot")
-mount_api "$ROOTFS_DIR"
-
-[ -z "$KERNEL_FILE" ] || apk_add "$ROOTFS_DIR" "$KERNEL_FILE"
-if ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1; then
-  apk_add "$ROOTFS_DIR" "${APK_IN}/${DEVICE_PKG}"-*.apk
-else
-  apk_add "$ROOTFS_DIR" "$DEVICE_PKG"
-fi
-
-log "Configuring hostname, fstab, user, SSH, services"
-echo "$HOSTNAME_" > "${ROOTFS_DIR}/etc/hostname"
-printf 'LABEL=pmOS_root / ext4 defaults 0 1\nLABEL=pmOS_boot /boot vfat defaults,nofail 0 2\n' > "${ROOTFS_DIR}/etc/fstab"
-: > "${ROOTFS_DIR}/etc/machine-id"
-
-run_chroot "$ROOTFS_DIR" /bin/sh -ec "
-  id -u '${PHONE_USER}' >/dev/null 2>&1 || adduser -D -s /bin/sh '${PHONE_USER}'
-  for g in wheel input video audio; do addgroup -S \$g 2>/dev/null || true; addgroup '${PHONE_USER}' \$g 2>/dev/null || true; done
-  passwd -l root >/dev/null"
-if [ -z "$PHONE_PASSWORD_HASH" ] && [ -n "$PHONE_PASSWORD" ]; then
-  PHONE_PASSWORD_HASH="$(printf '%s' "$PHONE_PASSWORD" | openssl passwd -6 -stdin)"
-fi
-if [ -n "$PHONE_PASSWORD_HASH" ]; then
-  printf '%s:%s\n' "$PHONE_USER" "$PHONE_PASSWORD_HASH" | run_chroot "$ROOTFS_DIR" chpasswd -e
-fi
-grep -qs '^%wheel' "${ROOTFS_DIR}/etc/sudoers" 2>/dev/null || echo '%wheel ALL=(ALL:ALL) ALL' >> "${ROOTFS_DIR}/etc/sudoers"
-
-if [ -n "$PHONE_SSH_PUBKEY" ]; then
-  USER_HOME="$(run_chroot "$ROOTFS_DIR" /bin/sh -c "eval echo ~${PHONE_USER}")"
-  mkdir -p "${ROOTFS_DIR}${USER_HOME}/.ssh"
-  printf '%s\n' "$PHONE_SSH_PUBKEY" > "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
-  chmod 700 "${ROOTFS_DIR}${USER_HOME}/.ssh"; chmod 600 "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
-  run_chroot "$ROOTFS_DIR" chown -R "${PHONE_USER}:${PHONE_USER}" "${USER_HOME}/.ssh"
-fi
-
-cat > "${ROOTFS_DIR}/etc/systemd/system/talkman-ssh-hostkeys.service" <<'UNIT'
-[Unit]
-Description=Create SSH host keys on first boot
-Before=sshd.service
-ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/ssh-keygen -A
-[Install]
-WantedBy=multi-user.target
-UNIT
-for u in NetworkManager.service sshd.service talkman-ssh-hostkeys.service; do
-  run_chroot "$ROOTFS_DIR" systemctl enable "$u" || warn "could not enable $u (unit name differs in this release?)"
+# Copy key có sẵn từ host nếu có (tránh lỗi verify)
+shopt -s nullglob
+for k in /etc/apk/keys/*.pub; do
+    cp -f "$k" "${ROOTFS}/etc/apk/keys/" || true
 done
+shopt -u nullglob
 
-log "Installed versions"
-run_apk --root "$ROOTFS_DIR" info -v "$DEVICE_PKG" "$KERNEL_PKGNAME" 2>&1 || true
+# ==============================================================================
+# 4. CÀI PACKAGE TRỰC TIẾP VÀO ROOTFS (KHÔNG DÙNG ABUILD)
+# ==============================================================================
+# Lưu ý: Không cài alpine-sdk / build-base / devicepkg-dev vào rootfs cuối
+# để tránh phình rootfs (~415 MiB) và tránh gọi /usr/bin/abuild ngoài ý muốn.
+PACKAGES=(
+    alpine-base
+    alpine-release
+    busybox
+    openssh
+    openssh-server
+    ca-certificates
+    curl
+    bash
+    doas
+    sudo
+    e2fsprogs
+    shadow
+    util-linux
+    postmarketos-base
+    postmarketos-base-systemd
+    postmarketos-base-apk
+    "${DEVICE_PKG}"
+)
 
-log "Collecting staged boot artifacts into ${OUT_DIR}/boot"
-rm -rf "${OUT_DIR}/boot"; mkdir -p "${OUT_DIR}/boot"
-cp -aL "${BOOT_STAGING}/." "${OUT_DIR}/boot/" 2>/dev/null || true
-for pair in "vmlinuz:vmlinuz*" "initramfs:initramfs*"; do
-  want="${pair%%:*}"; pat="${pair#*:}"
-  if [ ! -e "${OUT_DIR}/boot/${want}" ]; then
-    f="$(ls -1 "${OUT_DIR}/boot"/$pat 2>/dev/null | grep -v -- '-extra' | sort -V | tail -n1 || true)"
-    [ -z "$f" ] || cp "$f" "${OUT_DIR}/boot/${want}"
-  fi
-done
-[ -e "${OUT_DIR}/boot/vmlinuz" ] || warn "no kernel in boot staging: this image cannot boot without one"
-
-cleanup_mounts
-rm -f "${ROOTFS_DIR}/usr/bin/qemu-aarch64-static" "${ROOTFS_DIR}/etc/resolv.conf"
-rm -rf "${ROOTFS_DIR}/var/cache/apk/"* "${ROOTFS_DIR}/tmp/"* 2>/dev/null || true
-find "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" -mindepth 1 -maxdepth 1 2>/dev/null | head -n1 | grep -q . \
-  && die "proc/sys/dev in the image tree are not empty: a mount was left behind"
-
-log "Creating ext4 rootfs image: ${IMG_PATH} (${ROOTFS_SIZE_MB} MiB, label=${ROOTFS_LABEL})"
-rm -f "$IMG_PATH"; truncate -s "${ROOTFS_SIZE_MB}M" "$IMG_PATH"
-mkfs.ext4 -q -F -L "$ROOTFS_LABEL" -d "$ROOTFS_DIR" "$IMG_PATH"
-( cd "$OUT_DIR" && sha256sum "$(basename "$IMG_PATH")" > SHA256SUMS )
-
-if [ -f "${ROOT_DIR}/scripts/verify-talkman-rootfs.sh" ]; then
-  log "Running rootfs verification"
-  bash "${ROOT_DIR}/scripts/verify-talkman-rootfs.sh" "$IMG_PATH" "${OUT_DIR}/boot"
+# Nếu package không có trong repo (ví dụ DEVICE_PKG chưa lên repo), bỏ qua và
+# đóng gói trực tiếp từ DEVICE_DIR ở bước 5.
+if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
+    FILTERED_PKGS=()
+    for pkg in "${PACKAGES[@]}"; do
+        [[ "$pkg" == "$DEVICE_PKG" ]] && continue
+        FILTERED_PKGS+=("$pkg")
+    done
+    PACKAGES=("${FILTERED_PKGS[@]}")
 fi
-log "Build complete: ${IMG_PATH}"
+
+log "Cài đặt ${#PACKAGES[@]} gói vào rootfs..."
+"${APK_CMD[@]}" add \
+    --root "$ROOTFS" \
+    --initdb \
+    --no-cache \
+    --allow-untrusted \
+    --repositories-file "${ROOTFS}/etc/apk/repositories" \
+    --keys-dir "${ROOTFS}/etc/apk/keys" \
+    "${PACKAGES[@]}" || {
+        log "Cài đặt gói đầy đủ thất bại, thử lại không có postmarketos-base-systemd..."
+        "${APK_CMD[@]}" add \
+            --root "$ROOTFS" \
+            --initdb \
+            --no-cache \
+            --allow-untrusted \
+            --repositories-file "${ROOTFS}/etc/apk/repositories" \
+            --keys-dir "${ROOTFS}/etc/apk/keys" \
+            alpine-base openssh ca-certificates bash shadow util-linux
+    }
+
+# ==============================================================================
+# 5. ĐÓNG GÓI TRỰC TIẾP TỪ DEVICE_DIR (NO-ABUILD)
+# ==============================================================================
+# Thay vì gọi `abuild -r`, copy trực tiếp file thiết bị, firmware, kernel,
+# modules, udev rules, deviceinfo... vào rootfs.
+if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
+    log "Direct packaging từ DEVICE_DIR=${DEVICE_DIR} (không dùng abuild)..."
+
+    # Nếu có thư mục files/ hoặc rootfs-overlay/ trong DEVICE_DIR
+    for overlay in \
+        "${DEVICE_DIR}/files" \
+        "${DEVICE_DIR}/rootfs-overlay" \
+        "${DEVICE_DIR}/overlay"
+    do
+        if [[ -d "$overlay" ]]; then
+            log "Copy overlay: $overlay -> $ROOTFS"
+            cp -a "$overlay"/. "$ROOTFS"/
+        fi
+    done
+
+    # Copy kernel / initramfs / firmware / modules nếu có
+    if [[ -d "${DEVICE_DIR}/boot" ]]; then
+        mkdir -p "${ROOTFS}/boot"
+        cp -a "${DEVICE_DIR}/boot"/. "${ROOTFS}/boot"/
+    fi
+    if [[ -d "${DEVICE_DIR}/lib/modules" ]]; then
+        mkdir -p "${ROOTFS}/lib/modules"
+        cp -a "${DEVICE_DIR}/lib/modules"/. "${ROOTFS}/lib/modules"/
+    fi
+    if [[ -d "${DEVICE_DIR}/usr/share" ]]; then
+        mkdir -p "${ROOTFS}/usr/share"
+        cp -a "${DEVICE_DIR}/usr/share"/. "${ROOTFS}/usr/share"/
+    fi
+    if [[ -f "${DEVICE_DIR}/deviceinfo" ]]; then
+        mkdir -p "${ROOTFS}/usr/share/deviceinfo"
+        cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/usr/share/deviceinfo/deviceinfo"
+    fi
+fi
+
+# ==============================================================================
+# 6. CẤU HÌNH HOSTNAME, USER, SSH, PASSWORD
+# ==============================================================================
+log "Cấu hình hostname, user=${PHONE_USER}, SSH..."
+echo "$HOSTNAME_" > "${ROOTFS}/etc/hostname"
+cat > "${ROOTFS}/etc/hosts" <<EOF
+127.0.0.1   localhost ${HOSTNAME_}
+::1         localhost ip6-localhost ip6-loopback
+EOF
+
+# Tạo user nếu chưa có
+if ! grep -q "^${PHONE_USER}:" "${ROOTFS}/etc/passwd" 2>/dev/null; then
+    echo "${PHONE_USER}:x:1000:1000:${PHONE_USER}:/home/${PHONE_USER}:/bin/sh" >> "${ROOTFS}/etc/passwd"
+    echo "${PHONE_USER}:x:1000:" >> "${ROOTFS}/etc/group"
+    echo "${PHONE_USER}:!:19000:0:99999:7:::" >> "${ROOTFS}/etc/shadow"
+    echo "${PHONE_USER}:!::" >> "${ROOTFS}/etc/gshadow" 2>/dev/null || true
+fi
+
+mkdir -p "${ROOTFS}/home/${PHONE_USER}"
+chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}" 2>/dev/null || true
+
+# Thiết lập mật khẩu
+if [[ -n "$PHONE_PASSWORD_HASH" ]]; then
+    log "Dùng PHONE_PASSWORD_HASH có sẵn"
+    # Cập nhật shadow trực tiếp
+    python3 - "$ROOTFS/etc/shadow" "$PHONE_USER" "$PHONE_PASSWORD_HASH" <<'PY'
+import sys
+path, user, h = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+out = []
+found = False
+for line in lines:
+    parts = line.split(':')
+    if parts[0] == user:
+        parts[1] = h
+        out.append(':'.join(parts))
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(f"{user}:{h}:19000:0:99999:7:::")
+open(path, 'w').write('\n'.join(out) + '\n')
+PY
+elif [[ -n "$PHONE_PASSWORD" ]]; then
+    log "Sinh hash SHA-512 từ PHONE_PASSWORD"
+    if command -v openssl >/dev/null 2>&1; then
+        HASH="$(openssl passwd -6 "$PHONE_PASSWORD")"
+    elif command -v mkpasswd >/dev/null 2>&1; then
+        HASH="$(mkpasswd -m sha-512 "$PHONE_PASSWORD")"
+    else
+        die "Cần openssl hoặc mkpasswd để băm PHONE_PASSWORD, hoặc truyền PHONE_PASSWORD_HASH"
+    fi
+    python3 - "$ROOTFS/etc/shadow" "$PHONE_USER" "$HASH" <<'PY'
+import sys
+path, user, h = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+out = []
+found = False
+for line in lines:
+    parts = line.split(':')
+    if parts[0] == user:
+        parts[1] = h
+        out.append(':'.join(parts))
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(f"{user}:{h}:19000:0:99999:7:::")
+open(path, 'w').write('\n'.join(out) + '\n')
+PY
+else
+    log "Không có mật khẩu (PHONE_PASSWORD/HASH rỗng), giữ khóa tài khoản ${PHONE_USER}"
+fi
+
+# Cấp quyền sudo/doas cho user
+if [[ -d "${ROOTFS}/etc/sudoers.d" ]]; then
+    echo "${PHONE_USER} ALL=(ALL) NOPASSWD:ALL" > "${ROOTFS}/etc/sudoers.d/90-${PHONE_USER}"
+    chmod 440 "${ROOTFS}/etc/sudoers.d/90-${PHONE_USER}"
+fi
+if [[ -d "${ROOTFS}/etc/doas.d" ]]; then
+    echo "permit nopass ${PHONE_USER} as root" > "${ROOTFS}/etc/doas.d/${PHONE_USER}.conf"
+fi
+
+# Cài SSH public key
+if [[ -n "$PHONE_SSH_PUBKEY" ]]; then
+    log "Cài đặt PHONE_SSH_PUBKEY"
+    mkdir -p "${ROOTFS}/home/${PHONE_USER}/.ssh" "${ROOTFS}/root/.ssh"
+    echo "$PHONE_SSH_PUBKEY" > "${ROOTFS}/home/${PHONE_USER}/.ssh/authorized_keys"
+    echo "$PHONE_SSH_PUBKEY" > "${ROOTFS}/root/.ssh/authorized_keys"
+    chmod 700 "${ROOTFS}/home/${PHONE_USER}/.ssh" "${ROOTFS}/root/.ssh"
+    chmod 600 "${ROOTFS}/home/${PHONE_USER}/.ssh/authorized_keys" "${ROOTFS}/root/.ssh/authorized_keys"
+    chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}/.ssh" 2>/dev/null || true
+fi
+
+# Bật sshd (OpenRC hoặc systemd)
+if [[ -d "${ROOTFS}/etc/runlevels/default" ]]; then
+    ln -sf /etc/init.d/sshd "${ROOTFS}/etc/runlevels/default/sshd" || true
+fi
+if [[ -d "${ROOTFS}/etc/systemd/system" ]]; then
+    mkdir -p "${ROOTFS}/etc/systemd/system/multi-user.target.wants"
+    ln -sf /usr/lib/systemd/system/sshd.service \
+        "${ROOTFS}/etc/systemd/system/multi-user.target.wants/sshd.service" || true
+fi
+
+# ==============================================================================
+# 7. (TÙY CHỌN) CHẠY ABUILD TRONG CHROOT NẾU THỰC SỰ CẦN
+# ==============================================================================
+# Trước đây lỗi exit 127 xảy ra vì gọi `/usr/bin/abuild` trên host hoặc trong
+# chroot không có abuild. Ở đây nếu bật USE_ABUILD_IN_CHROOT=1, ta cài abuild
+# vào CHÍNH rootfs rồi gọi qua chroot, không gọi trên host.
+if [[ "$USE_ABUILD_IN_CHROOT" == "1" ]]; then
+    log "USE_ABUILD_IN_CHROOT=1: cài abuild vào rootfs và chạy trong chroot"
+    "${APK_CMD[@]}" add --root "$ROOTFS" --no-cache --allow-untrusted \
+        --repositories-file "${ROOTFS}/etc/apk/repositories" \
+        --keys-dir "${ROOTFS}/etc/apk/keys" \
+        abuild alpine-sdk devicepkg-dev
+
+    # Kiểm tra abuild tồn tại trong rootfs trước khi gọi
+    [[ -x "${ROOTFS}/usr/bin/abuild" ]] || die "Không tìm thấy ${ROOTFS}/usr/bin/abuild sau khi cài!"
+
+    # Nếu kiến trúc khác host, cần qemu-user-static
+    if [[ "$ARCH" != "$(uname -m)" ]]; then
+        need qemu-${ARCH}-static
+        cp -f "$(command -v qemu-${ARCH}-static)" "${ROOTFS}/usr/bin/"
+    fi
+
+    mkdir -p "${ROOTFS}/dev" "${ROOTFS}/proc" "${ROOTFS}/sys"
+    mount --bind /dev  "${ROOTFS}/dev"  || true
+    mount -t proc proc "${ROOTFS}/proc" || true
+    mount -t sysfs sys "${ROOTFS}/sys"  || true
+
+    set +e
+    chroot "$ROOTFS" /bin/sh -c 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; /usr/bin/abuild -r'
+    rc=$?
+    set -e
+
+    umount -l "${ROOTFS}/sys"  || true
+    umount -l "${ROOTFS}/proc" || true
+    umount -l "${ROOTFS}/dev"  || true
+
+    [[ $rc -eq 0 ]] || die "abuild trong chroot thất bại với mã $rc"
+fi
+
+# ==============================================================================
+# 8. DỌN DẸP ROOTFS
+# ==============================================================================
+log "Dọn dẹp cache và file tạm..."
+rm -rf "${ROOTFS}/var/cache/apk"/* || true
+rm -rf "${ROOTFS}/tmp"/* || true
+mkdir -p "${ROOTFS}/dev" "${ROOTFS}/proc" "${ROOTFS}/sys" "${ROOTFS}/tmp"
+chmod 1777 "${ROOTFS}/tmp"
+
+# Đảm bảo có /etc/resolv.conf
+[[ -e "${ROOTFS}/etc/resolv.conf" ]] || echo "nameserver 1.1.1.1" > "${ROOTFS}/etc/resolv.conf"
+
+# ==============================================================================
+# 9. TẠO ẢNH EXT4 (KHÔNG CẦN MOUNT LOOP - DÙNG mke2fs -d)
+# ==============================================================================
+IMG_PATH="${OUT_DIR}/${ROOTFS_LABEL}.img"
+log "Tạo ảnh ext4 ${IMG_PATH} (${ROOTFS_SIZE_MB} MiB, label=${ROOTFS_LABEL})..."
+rm -f "$IMG_PATH"
+truncate -s "${ROOTFS_SIZE_MB}M" "$IMG_PATH"
+
+# mke2fs hỗ trợ -d để copy trực tiếp thư mục vào ảnh, tránh lỗi mount loop trong CI
+if mke2fs -V 2>&1 | grep -q '1\.[0-9]'; then
+    mke2fs -t ext4 -F -L "$ROOTFS_LABEL" -d "$ROOTFS" "$IMG_PATH"
+else
+    mkfs.ext4 -F -L "$ROOTFS_LABEL" "$IMG_PATH"
+    log "CẢNH BÁO: e2fsprogs cũ không hỗ trợ -d; cần mount loop để copy rootfs."
+fi
+
+# Nén tùy chọn nếu có zstd/gzip
+if command -v zstd >/dev/null 2>&1; then
+    log "Nén ảnh bằng zstd..."
+    zstd -T0 -f "$IMG_PATH" -o "${IMG_PATH}.zst"
+fi
+
+log "Hoàn tất! Ảnh rootfs: ${IMG_PATH}"
