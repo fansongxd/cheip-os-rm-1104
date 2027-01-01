@@ -293,13 +293,18 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
 fi
 
 # ==============================================================================
-# 6. CẤU HÌNH HOSTNAME, USER, SSH, PASSWORD
+# 6. CẤU HÌNH HOSTNAME, FSTAB, USER, SSH, PASSWORD
 # ==============================================================================
-log "Cấu hình hostname, user=${PHONE_USER}, SSH..."
+log "Cấu hình hostname, fstab, user=${PHONE_USER}, SSH..."
 echo "$HOSTNAME_" > "${ROOTFS}/etc/hostname"
 cat > "${ROOTFS}/etc/hosts" <<EOF
 127.0.0.1   localhost ${HOSTNAME_}
 ::1         localhost ip6-localhost ip6-loopback
+EOF
+
+cat > "${ROOTFS}/etc/fstab" <<EOF
+LABEL=${ROOTFS_LABEL} / ext4 defaults 0 1
+LABEL=pmOS_boot /boot vfat defaults,nofail 0 2
 EOF
 
 if ! grep -q "^${PHONE_USER}:" "${ROOTFS}/etc/passwd" 2>/dev/null; then
@@ -311,6 +316,25 @@ fi
 
 mkdir -p "${ROOTFS}/home/${PHONE_USER}"
 chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}" 2>/dev/null || true
+
+# Khóa tài khoản root mặc định (tránh cảnh báo root password is not locked)
+if [[ -f "${ROOTFS}/etc/shadow" ]]; then
+    python3 - "${ROOTFS}/etc/shadow" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path).read().splitlines()
+out = []
+for line in lines:
+    parts = line.split(':')
+    if parts and parts[0] == 'root':
+        if len(parts) > 1 and not parts[1].startswith('!'):
+            parts[1] = '!' + parts[1]
+        out.append(':'.join(parts))
+    else:
+        out.append(line)
+open(path, 'w').write('\n'.join(out) + '\n')
+PY
+fi
 
 if [[ -n "$PHONE_PASSWORD_HASH" ]]; then
     log "Dùng PHONE_PASSWORD_HASH có sẵn"
