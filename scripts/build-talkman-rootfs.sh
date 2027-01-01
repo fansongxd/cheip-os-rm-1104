@@ -51,6 +51,14 @@ trap cleanup_mounts EXIT
 
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required host command: $1"; }
 
+CHROOT_CMD="$(command -v chroot 2>/dev/null || true)"
+[ -n "$CHROOT_CMD" ] || [ -x /usr/sbin/chroot ] && CHROOT_CMD="${CHROOT_CMD:-/usr/sbin/chroot}"
+
+run_chroot() {
+  [ -n "$CHROOT_CMD" ] || die "chroot command not found"
+  "$CHROOT_CMD" "$@"
+}
+
 mount_api() {
   local t="$1"
   mkdir -p "$t/proc" "$t/sys" "$t/dev" "$t/boot"
@@ -108,7 +116,7 @@ run_apk() {
         *)              args+=("$a") ;;
       esac
     done
-    chroot "$HOST_ALPINE_DIR" "$APK_BIN" "${args[@]}"
+    run_chroot "$HOST_ALPINE_DIR" "$APK_BIN" "${args[@]}"
   else
     apk "$@"
   fi
@@ -141,13 +149,13 @@ bootstrap_host_apk() {
 
   APK_BIN=""
   for p in /sbin/apk /usr/sbin/apk /bin/apk /usr/bin/apk; do
-    if chroot "$HOST_ALPINE_DIR" "$p" --version >/dev/null 2>&1; then
+    if run_chroot "$HOST_ALPINE_DIR" "$p" --version >/dev/null 2>&1; then
       APK_BIN="$p"
       break
     fi
   done
   [ -n "$APK_BIN" ] || die "no working apk inside the extracted minirootfs (tried /sbin /usr/sbin /bin /usr/bin)"
-  log "using $APK_BIN from the minirootfs: $(chroot "$HOST_ALPINE_DIR" "$APK_BIN" --version)"
+  log "using $APK_BIN from the minirootfs: $(run_chroot "$HOST_ALPINE_DIR" "$APK_BIN" --version)"
   USE_CHROOT_APK=1
 }
 
@@ -185,6 +193,7 @@ apk_add_noscripts() {
 USE_CHROOT_APK=0
 bootstrap_host_apk
 require_cmd qemu-aarch64-static; require_cmd mkfs.ext4; require_cmd curl; require_cmd sha256sum; require_cmd openssl
+[ -n "$CHROOT_CMD" ] || die "Missing required host command: chroot"
 if [ "$(uname -m)" != aarch64 ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
   die "qemu-aarch64 binfmt is not registered (apt install qemu-user-static binfmt-support)"
 fi
@@ -233,7 +242,7 @@ if [ -n "$DEVICE_PKG_DIR" ]; then
   cp "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa.pub" "${BUILDER_DIR}/etc/apk/keys/"
   printf 'PACKAGER="ci <ci@localhost>"\nPACKAGER_PRIVKEY="/etc/abuild/talkman-ci.rsa"\nCARCH="aarch64"\n' > "${BUILDER_DIR}/etc/abuild.conf"
 
-  env -i chroot "$BUILDER_DIR" /bin/sh -ec '
+  run_chroot "$BUILDER_DIR" /bin/sh -ec '
     export HOME=/root
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     cd /build/pkg
@@ -268,7 +277,7 @@ echo "$HOSTNAME_" > "${ROOTFS_DIR}/etc/hostname"
 printf 'LABEL=pmOS_root / ext4 defaults 0 1\nLABEL=pmOS_boot /boot vfat defaults,nofail 0 2\n' > "${ROOTFS_DIR}/etc/fstab"
 : > "${ROOTFS_DIR}/etc/machine-id"
 
-chroot "$ROOTFS_DIR" /bin/sh -ec "
+run_chroot "$ROOTFS_DIR" /bin/sh -ec "
   id -u '${PHONE_USER}' >/dev/null 2>&1 || adduser -D -s /bin/sh '${PHONE_USER}'
   for g in wheel input video audio; do addgroup -S \$g 2>/dev/null || true; addgroup '${PHONE_USER}' \$g 2>/dev/null || true; done
   passwd -l root >/dev/null"
@@ -276,16 +285,16 @@ if [ -z "$PHONE_PASSWORD_HASH" ] && [ -n "$PHONE_PASSWORD" ]; then
   PHONE_PASSWORD_HASH="$(printf '%s' "$PHONE_PASSWORD" | openssl passwd -6 -stdin)"
 fi
 if [ -n "$PHONE_PASSWORD_HASH" ]; then
-  printf '%s:%s\n' "$PHONE_USER" "$PHONE_PASSWORD_HASH" | chroot "$ROOTFS_DIR" chpasswd -e
+  printf '%s:%s\n' "$PHONE_USER" "$PHONE_PASSWORD_HASH" | run_chroot "$ROOTFS_DIR" chpasswd -e
 fi
 grep -qs '^%wheel' "${ROOTFS_DIR}/etc/sudoers" 2>/dev/null || echo '%wheel ALL=(ALL:ALL) ALL' >> "${ROOTFS_DIR}/etc/sudoers"
 
 if [ -n "$PHONE_SSH_PUBKEY" ]; then
-  USER_HOME="$(chroot "$ROOTFS_DIR" /bin/sh -c "eval echo ~${PHONE_USER}")"
+  USER_HOME="$(run_chroot "$ROOTFS_DIR" /bin/sh -c "eval echo ~${PHONE_USER}")"
   mkdir -p "${ROOTFS_DIR}${USER_HOME}/.ssh"
   printf '%s\n' "$PHONE_SSH_PUBKEY" > "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
   chmod 700 "${ROOTFS_DIR}${USER_HOME}/.ssh"; chmod 600 "${ROOTFS_DIR}${USER_HOME}/.ssh/authorized_keys"
-  chroot "$ROOTFS_DIR" chown -R "${PHONE_USER}:${PHONE_USER}" "${USER_HOME}/.ssh"
+  run_chroot "$ROOTFS_DIR" chown -R "${PHONE_USER}:${PHONE_USER}" "${USER_HOME}/.ssh"
 fi
 
 cat > "${ROOTFS_DIR}/etc/systemd/system/talkman-ssh-hostkeys.service" <<'UNIT'
@@ -300,7 +309,7 @@ ExecStart=/usr/bin/ssh-keygen -A
 WantedBy=multi-user.target
 UNIT
 for u in NetworkManager.service sshd.service talkman-ssh-hostkeys.service; do
-  chroot "$ROOTFS_DIR" systemctl enable "$u" || warn "could not enable $u (unit name differs in this release?)"
+  run_chroot "$ROOTFS_DIR" systemctl enable "$u" || warn "could not enable $u (unit name differs in this release?)"
 done
 
 log "Installed versions"
