@@ -67,6 +67,30 @@ jobs:
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
           [ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${HOST}/etc/resolv.conf"
 
+          install_unshare_shim() {
+            local t="$1"
+            if [ -e "$t/sbin/unshare" ] && [ ! -e "$t/sbin/unshare.real" ]; then
+              mv "$t/sbin/unshare" "$t/sbin/unshare.real"
+              cat > "$t/sbin/unshare" <<'SHIM'
+#!/bin/sh
+if /sbin/unshare.real "$@"; then
+  exit 0
+fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -*) shift ;;
+    *)  break ;;
+  esac
+done
+[ "$#" -gt 0 ] || exit 0
+exec "$@"
+SHIM
+              chmod 0755 "$t/sbin/unshare"
+            fi
+          }
+          install_unshare_shim "$HOST"
+
           cat > "${ROOT}/etc/apk/repositories" <<REPOS
           ${ALPINE_MIRROR}/v3.24/main
           ${ALPINE_MIRROR}/v3.24/community
@@ -79,14 +103,16 @@ jobs:
           mount --bind /dev "${HOST}/dev"
           trap 'umount -R "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
-          chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
+          chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
             add postmarketos-mkinitfs busybox kmod util-linux
 
           if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
             cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
-            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
+            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive --no-scripts add /work/kernel.apk
           fi
+
+          install_unshare_shim "$ROOT"
 
           if [ -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" ]; then
             cp -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" "${ROOT}/etc/deviceinfo/deviceinfo"
