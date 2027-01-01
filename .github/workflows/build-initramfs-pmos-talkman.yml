@@ -49,7 +49,9 @@ jobs:
           KVER: ${{ inputs.kernel_version }}
           PMOS_MIRROR: "http://mirror.postmarketos.org/postmarketos"
           ALPINE_MIRROR: "http://dl-cdn.alpinelinux.org/alpine"
+          SRC_DIR: ${{ github.workspace }}
         run: |
+          sudo -E bash - <<'EOF'
           set -euo pipefail
           WORK="/tmp/mkinitfs-work"
           ROOT="${WORK}/rootfs"
@@ -65,11 +67,11 @@ jobs:
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
           [ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${HOST}/etc/resolv.conf"
 
-          cat > "${ROOT}/etc/apk/repositories" <<EOF
+          cat > "${ROOT}/etc/apk/repositories" <<REPOS
           ${ALPINE_MIRROR}/v3.24/main
           ${ALPINE_MIRROR}/v3.24/community
           ${PMOS_MIRROR}/v26.06
-          EOF
+          REPOS
 
           mount --rbind "$WORK" "${HOST}/work"
           mount --make-rprivate "${HOST}/work" 2>/dev/null || true
@@ -77,19 +79,19 @@ jobs:
           mount --bind /dev "${HOST}/dev"
           trap 'umount -R "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
-          chroot "$HOST" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
+          chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
             --repositories-file /work/rootfs/etc/apk/repositories \
             add postmarketos-mkinitfs busybox kmod util-linux
 
-          if [ -f work-in/kernel.apk ]; then
-            cp work-in/kernel.apk "${WORK}/kernel.apk"
-            chroot "$HOST" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
+          if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
+            cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
+            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
           fi
 
-          if [ -f device-microsoft-talkman/deviceinfo ]; then
-            cp -f device-microsoft-talkman/deviceinfo "${ROOT}/etc/deviceinfo/deviceinfo"
+          if [ -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" ]; then
+            cp -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" "${ROOT}/etc/deviceinfo/deviceinfo"
           fi
-          for m in device-microsoft-talkman/*modules* device-microsoft-talkman/modules-initfs; do
+          for m in "${SRC_DIR}/device-microsoft-talkman/"*modules* "${SRC_DIR}/device-microsoft-talkman/modules-initfs"; do
             [ -f "$m" ] && cp -f "$m" "${ROOT}/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules" && break
           done
 
@@ -97,8 +99,10 @@ jobs:
           chroot "$ROOT" /usr/bin/mkinitfs -o "/boot/initramfs-${KVER}" "${KVER}" || \
             chroot "$ROOT" /bin/sh -c "mkinitfs -o /boot/initramfs-${KVER} ${KVER}"
 
-          cp -f "${ROOT}/boot/initramfs-${KVER}" out-initramfs/initramfs
-          ls -lh out-initramfs/initramfs
+          cp -f "${ROOT}/boot/initramfs-${KVER}" "${SRC_DIR}/out-initramfs/initramfs"
+          chown -R "$(id -u):$(id -g)" "${SRC_DIR}/out-initramfs"
+          ls -lh "${SRC_DIR}/out-initramfs/initramfs"
+          EOF
 
       - name: Upload initramfs artifact
         uses: actions/upload-artifact@v4
