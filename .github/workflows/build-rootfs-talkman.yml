@@ -93,11 +93,12 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" out
           sudo chmod -R u+rwX out
           cd out
-          rm -f microsoft-talkman-root.img.xz
+          rm -f microsoft-talkman-root.img.xz pmOS_root.img pmOS_root.img.zst
           xz -T0 -3 -f -k microsoft-talkman-root.img
           rm -f microsoft-talkman-root.img
           sha256sum microsoft-talkman-root.img.xz > SHA256SUMS
-          ls -la . boot
+          ls -la .
+          [ -d boot ] && ls -la boot || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
