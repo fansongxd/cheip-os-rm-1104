@@ -225,7 +225,7 @@ done
 if [ -n "$DEVICE_PKG_DIR" ]; then
   log "Building ${DEVICE_PKG} from ${DEVICE_PKG_DIR} in a separate builder tree"
   prepare_tree "$BUILDER_DIR"
-  apk_add_noscripts "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev
+  apk_add_noscripts "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev abuild
   install_unshare_fallback "$BUILDER_DIR"
   mount_api "$BUILDER_DIR"
 
@@ -245,9 +245,11 @@ if [ -n "$DEVICE_PKG_DIR" ]; then
   run_chroot "$BUILDER_DIR" /bin/sh -ec '
     export HOME=/root
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    ABUILD_BIN="$(command -v abuild 2>/dev/null || find /usr /bin /sbin -name abuild -type f -executable 2>/dev/null | head -n 1 || true)"
+    [ -n "$ABUILD_BIN" ] || { ls -la /usr/bin /bin /sbin >&2; exit 127; }
     cd /build/pkg
-    abuild -F checksum
-    abuild -F -d
+    "$ABUILD_BIN" -F checksum
+    "$ABUILD_BIN" -F -d
   '
   find "${BUILDER_DIR}/root/packages" -name "${DEVICE_PKG}-*.apk" -exec cp {} "${APK_IN}/" \;
   ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1 || die "abuild produced no ${DEVICE_PKG} apk"
