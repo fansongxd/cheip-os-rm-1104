@@ -53,16 +53,17 @@ jobs:
           set -euo pipefail
           WORK="/tmp/mkinitfs-work"
           ROOT="${WORK}/rootfs"
+          HOST="${WORK}/host"
           rm -rf "$WORK"
           mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/etc/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
+          mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
 
-          # Bootstrap Alpine minirootfs x86_64 để chạy apk --arch aarch64
           curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
           TARBALL="$(awk '/file: alpine-minirootfs-.*-x86_64\.tar\.gz/{print $2; exit}' /tmp/rel.yaml)"
           curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/${TARBALL}" -o /tmp/alpine.tar.gz
-          mkdir -p "${WORK}/host"
-          tar -xzf /tmp/alpine.tar.gz -C "${WORK}/host"
-          cp /etc/resolv.conf "${WORK}/host/etc/resolv.conf"
+          tar -xzf /tmp/alpine.tar.gz -C "$HOST"
+          mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
+          [ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${HOST}/etc/resolv.conf"
 
           cat > "${ROOT}/etc/apk/repositories" <<EOF
           ${ALPINE_MIRROR}/v3.24/main
@@ -70,21 +71,21 @@ jobs:
           ${PMOS_MIRROR}/v26.06
           EOF
 
-          mount --rbind "$WORK" "${WORK}/host/work"
-          mount -t proc proc "${WORK}/host/proc"
-          mount --bind /dev "${WORK}/host/dev"
-          trap 'umount -l "${WORK}/host/dev" "${WORK}/host/proc" "${WORK}/host/work" 2>/dev/null || true' EXIT
+          mount --rbind "$WORK" "${HOST}/work"
+          mount --make-rprivate "${HOST}/work" 2>/dev/null || true
+          mount -t proc proc "${HOST}/proc"
+          mount --bind /dev "${HOST}/dev"
+          trap 'umount -R "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
-          chroot "${WORK}/host" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
+          chroot "$HOST" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
             --repositories-file /work/rootfs/etc/apk/repositories \
             add postmarketos-mkinitfs busybox kmod util-linux
 
           if [ -f work-in/kernel.apk ]; then
             cp work-in/kernel.apk "${WORK}/kernel.apk"
-            chroot "${WORK}/host" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
+            chroot "$HOST" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
           fi
 
-          # Chép deviceinfo và danh sách module của talkman nếu có
           if [ -f device-microsoft-talkman/deviceinfo ]; then
             cp -f device-microsoft-talkman/deviceinfo "${ROOT}/etc/deviceinfo/deviceinfo"
           fi
@@ -92,7 +93,7 @@ jobs:
             [ -f "$m" ] && cp -f "$m" "${ROOT}/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules" && break
           done
 
-          cp /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
+          [ -f /usr/bin/qemu-aarch64-static ] && cp -f /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
           chroot "$ROOT" /usr/bin/mkinitfs -o "/boot/initramfs-${KVER}" "${KVER}" || \
             chroot "$ROOT" /bin/sh -c "mkinitfs -o /boot/initramfs-${KVER} ${KVER}"
 
