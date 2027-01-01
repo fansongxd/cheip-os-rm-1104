@@ -89,9 +89,11 @@ jobs:
 
       - name: Compress
         run: |
+          set -euo pipefail
           cd out
-          xz -T0 -3 -k microsoft-talkman-root.img
-          rm microsoft-talkman-root.img
+          rm -f microsoft-talkman-root.img.xz
+          xz -T0 -3 -f -k microsoft-talkman-root.img
+          rm -f microsoft-talkman-root.img
           sha256sum microsoft-talkman-root.img.xz > SHA256SUMS
           ls -la . boot
 
