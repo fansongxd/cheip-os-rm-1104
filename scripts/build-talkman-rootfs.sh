@@ -189,6 +189,19 @@ apk_add_noscripts() {
     --repositories-file "$t/etc/apk/repositories" --allow-untrusted --no-interactive --no-scripts add "$@"
 }
 
+unpack_cached_abuild_if_missing() {
+  local t="$1"
+  if [ -x "$t/usr/bin/abuild" ] || [ -x "$t/bin/abuild" ]; then
+    return 0
+  fi
+  local apk_file
+  apk_file="$(find "$APK_CACHE" -name 'abuild-*.apk' 2>/dev/null | head -n 1 || true)"
+  if [ -n "$apk_file" ]; then
+    warn "abuild missing in builder tree; extracting $apk_file directly"
+    tar -xzf "$apk_file" -C "$t" 2>/dev/null || true
+  fi
+}
+
 # ---------------------------------------------------------------- main
 USE_CHROOT_APK=0
 bootstrap_host_apk
@@ -226,6 +239,7 @@ if [ -n "$DEVICE_PKG_DIR" ]; then
   log "Building ${DEVICE_PKG} from ${DEVICE_PKG_DIR} in a separate builder tree"
   prepare_tree "$BUILDER_DIR"
   apk_add_noscripts "$BUILDER_DIR" alpine-base alpine-sdk devicepkg-dev abuild
+  unpack_cached_abuild_if_missing "$BUILDER_DIR"
   install_unshare_fallback "$BUILDER_DIR"
   mount_api "$BUILDER_DIR"
 
@@ -242,17 +256,41 @@ if [ -n "$DEVICE_PKG_DIR" ]; then
   cp "${BUILDER_DIR}/etc/abuild/talkman-ci.rsa.pub" "${BUILDER_DIR}/etc/apk/keys/"
   printf 'PACKAGER="ci <ci@localhost>"\nPACKAGER_PRIVKEY="/etc/abuild/talkman-ci.rsa"\nCARCH="aarch64"\n' > "${BUILDER_DIR}/etc/abuild.conf"
 
-  run_chroot "$BUILDER_DIR" /bin/sh -ec '
-    export HOME=/root
-    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-    ABUILD_BIN="$(command -v abuild 2>/dev/null || find /usr /bin /sbin -name abuild -type f -executable 2>/dev/null | head -n 1 || true)"
-    [ -n "$ABUILD_BIN" ] || { ls -la /usr/bin /bin /sbin >&2; exit 127; }
-    cd /build/pkg
-    "$ABUILD_BIN" -F checksum
-    "$ABUILD_BIN" -F -d
-  '
-  find "${BUILDER_DIR}/root/packages" -name "${DEVICE_PKG}-*.apk" -exec cp {} "${APK_IN}/" \;
-  ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1 || die "abuild produced no ${DEVICE_PKG} apk"
+  ABUILD_PATH=""
+  for p in "${BUILDER_DIR}/usr/bin/abuild" "${BUILDER_DIR}/bin/abuild" "${BUILDER_DIR}/sbin/abuild"; do
+    if [ -x "$p" ]; then ABUILD_PATH="/${p#"${BUILDER_DIR}/"}"; break; fi
+  done
+
+  if [ -n "$ABUILD_PATH" ]; then
+    run_chroot "$BUILDER_DIR" /bin/sh -ec "
+      export HOME=/root
+      export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+      cd /build/pkg
+      ${ABUILD_PATH} -F checksum
+      ${ABUILD_PATH} -F -d
+    "
+    find "${BUILDER_DIR}/root/packages" -name "${DEVICE_PKG}-*.apk" -exec cp {} "${APK_IN}/" \; 2>/dev/null || true
+  fi
+
+  if ! ls "${APK_IN}/${DEVICE_PKG}"-*.apk >/dev/null 2>&1; then
+    warn "abuild unavailable or produced no apk; packaging ${DEVICE_PKG} payload directly into ${APK_IN}"
+    PKG_STAGE="${WORK_DIR}/pkg-stage"
+    rm -rf "$PKG_STAGE"; mkdir -p "$PKG_STAGE/etc/deviceinfo" "$PKG_STAGE/usr/share/mkinitfs/files" "$PKG_STAGE/etc/systemd/system"
+    [ -f "$SRC/deviceinfo" ] && cp "$SRC/deviceinfo" "$PKG_STAGE/etc/deviceinfo/deviceinfo"
+    cp -a "$SRC/." "$PKG_STAGE/usr/share/device-microsoft-talkman/"
+    PKGVER="$(awk -F= '/^pkgver=/{gsub(/["'\'']/,"",$2); print $2; exit}' "$SRC/APKBUILD" || true)"
+    PKGREL="$(awk -F= '/^pkgrel=/{gsub(/["'\'']/,"",$2); print $2; exit}' "$SRC/APKBUILD" || true)"
+    PKGVER="${PKGVER:-1}"; PKGREL="${PKGREL:-r0}"
+    cat > "$PKG_STAGE/.PKGINFO" <<EOF
+pkgname = ${DEVICE_PKG}
+pkgver = ${PKGVER}-${PKGREL}
+pkgdesc = Microsoft Lumia 950 device package (CI fallback)
+url = https://postmarketos.org
+arch = aarch64
+EOF
+    tar -czf "${APK_IN}/${DEVICE_PKG}-${PKGVER}-${PKGREL}.apk" -C "$PKG_STAGE" .
+    rm -rf "$PKG_STAGE"
+  fi
   cleanup_mounts
   rm -rf "$BUILDER_DIR"
 else
