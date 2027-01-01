@@ -282,8 +282,12 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
         cp -a "${DEVICE_DIR}/usr/share"/. "${ROOTFS}/usr/share"/
     fi
     if [[ -f "${DEVICE_DIR}/deviceinfo" ]]; then
-        mkdir -p "${ROOTFS}/usr/share/deviceinfo" "${ROOTFS}/etc/deviceinfo"
+        mkdir -p "${ROOTFS}/usr/share/deviceinfo"
         cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/usr/share/deviceinfo/deviceinfo"
+        if [[ -e "${ROOTFS}/etc/deviceinfo" && ! -d "${ROOTFS}/etc/deviceinfo" ]]; then
+            rm -f "${ROOTFS}/etc/deviceinfo"
+        fi
+        mkdir -p "${ROOTFS}/etc/deviceinfo"
         cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/etc/deviceinfo/deviceinfo"
     fi
 fi
