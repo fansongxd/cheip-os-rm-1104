@@ -23,6 +23,7 @@ ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.24}"
 PMOS_MIRROR="${PMOS_MIRROR:-https://mirror.postmarketos.org/postmarketos}"
 PMOS_REPO="${PMOS_REPO:-v26.06}"
+PMOS_SYSTEMD_REPO="${PMOS_SYSTEMD_REPO:-${PMOS_MIRROR}/extra-repos/systemd/${PMOS_REPO}}"
 
 ARCH="${ARCH:-aarch64}"
 HOST_ARCH="$(uname -m)"
@@ -162,6 +163,34 @@ cleanup_host_apk_mounts() {
 }
 trap cleanup_host_apk_mounts EXIT
 
+copy_talkman_payload() {
+    local src="$1" dst="$2"
+    mkdir -p "$dst/usr/libexec" "$dst/usr/lib/systemd/system" "$dst/usr/lib/udev/rules.d" "$dst/usr/share/mkinitfs/modules"
+    local f
+    while IFS= read -r -d '' f; do
+        local base
+        base="$(basename "$f")"
+        case "$base" in
+            talkman-*.sh)
+                cp -f "$f" "$dst/usr/libexec/${base}"
+                chmod 0755 "$dst/usr/libexec/${base}"
+                ;;
+            talkman-*.service|talkman-*.timer)
+                cp -f "$f" "$dst/usr/lib/systemd/system/${base}"
+                chmod 0644 "$dst/usr/lib/systemd/system/${base}"
+                ;;
+            *bluetooth*.rules|90-talkman-bluetooth-off.rules)
+                cp -f "$f" "$dst/usr/lib/udev/rules.d/90-talkman-bluetooth-off.rules"
+                chmod 0644 "$dst/usr/lib/udev/rules.d/90-talkman-bluetooth-off.rules"
+                ;;
+            *modules*|modules-initfs)
+                cp -f "$f" "$dst/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules"
+                chmod 0644 "$dst/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules"
+                ;;
+        esac
+    done < <(find "$src" -maxdepth 3 -type f -print0)
+}
+
 # ==============================================================================
 # 3. KHỞI TẠO ROOTFS VÀ CẤU HÌNH REPOSITORY
 # ==============================================================================
@@ -177,6 +206,9 @@ ${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
 ${PMOS_MIRROR}/${PMOS_REPO}
 EOF
+if [[ -n "$PMOS_SYSTEMD_REPO" ]]; then
+    printf '%s\n' "$PMOS_SYSTEMD_REPO" >> "${ROOTFS}/etc/apk/repositories"
+fi
 
 cat > "${ROOTFS}/etc/apk/arch" <<EOF
 ${ARCH}
@@ -207,6 +239,7 @@ PACKAGES=(
     e2fsprogs
     shadow
     util-linux
+    systemd
     postmarketos-base
     postmarketos-base-systemd
     postmarketos-base-apk
@@ -231,7 +264,7 @@ run_apk_rootfs "$ROOTFS" add \
     --repositories-file "${ROOTFS}/etc/apk/repositories" \
     --keys-dir "${ROOTFS}/etc/apk/keys" \
     "${PACKAGES[@]}" || {
-        log "Cài đặt gói đầy đủ thất bại, thử lại không có postmarketos-base-systemd..."
+        log "Cài đặt gói đầy đủ thất bại, thử lại không có systemd..."
         run_apk_rootfs "$ROOTFS" add \
             --arch "$ARCH" \
             --initdb \
@@ -269,6 +302,8 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
         fi
     done
 
+    copy_talkman_payload "$DEVICE_DIR" "$ROOTFS"
+
     if [[ -d "${DEVICE_DIR}/boot" ]]; then
         mkdir -p "${ROOTFS}/boot"
         cp -a "${DEVICE_DIR}/boot"/. "${ROOTFS}/boot"/
@@ -289,6 +324,17 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
         fi
         mkdir -p "${ROOTFS}/etc/deviceinfo"
         cp -f "${DEVICE_DIR}/deviceinfo" "${ROOTFS}/etc/deviceinfo/deviceinfo"
+    fi
+fi
+
+# Đảm bảo /sbin/init tồn tại (ưu tiên systemd nếu có)
+if [[ ! -e "${ROOTFS}/sbin/init" ]]; then
+    if [[ -x "${ROOTFS}/usr/lib/systemd/systemd" ]]; then
+        ln -sf /usr/lib/systemd/systemd "${ROOTFS}/sbin/init"
+    elif [[ -x "${ROOTFS}/lib/systemd/systemd" ]]; then
+        ln -sf /lib/systemd/systemd "${ROOTFS}/sbin/init"
+    elif [[ -x "${ROOTFS}/sbin/init-openrc" ]]; then
+        ln -sf /sbin/init-openrc "${ROOTFS}/sbin/init"
     fi
 fi
 
@@ -317,7 +363,6 @@ fi
 mkdir -p "${ROOTFS}/home/${PHONE_USER}"
 chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}" 2>/dev/null || true
 
-# Khóa tài khoản root mặc định (tránh cảnh báo root password is not locked)
 if [[ -f "${ROOTFS}/etc/shadow" ]]; then
     python3 - "${ROOTFS}/etc/shadow" <<'PY'
 import sys
