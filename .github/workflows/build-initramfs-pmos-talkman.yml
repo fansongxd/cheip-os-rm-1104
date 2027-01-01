@@ -1,0 +1,108 @@
+name: Build initramfs (pmOS talkman)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Kernel version for mkinitfs"
+        default: "6.18.66"
+      kernel_apk_url:
+        description: "Kernel APK URL (optional)"
+        default: ""
+      kernel_apk_sha256:
+        description: "Kernel APK SHA-256 (required if URL is set)"
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static binfmt-support curl tar gzip zstd
+
+      - name: Kernel apk (optional)
+        env:
+          URL: ${{ inputs.kernel_apk_url }}
+          SHA: ${{ inputs.kernel_apk_sha256 }}
+        run: |
+          mkdir -p work-in out-initramfs
+          if [ -n "$URL" ]; then
+            [ -n "$SHA" ] || { echo "::error::kernel_apk_sha256 is required"; exit 1; }
+            curl -fsSL --proto '=https' --proto-redir '=https' -o work-in/kernel.apk "$URL"
+            echo "$SHA  work-in/kernel.apk" | sha256sum -c -
+          fi
+
+      - name: Generate initramfs with mkinitfs
+        env:
+          KVER: ${{ inputs.kernel_version }}
+          PMOS_MIRROR: "http://mirror.postmarketos.org/postmarketos"
+          ALPINE_MIRROR: "http://dl-cdn.alpinelinux.org/alpine"
+        run: |
+          set -euo pipefail
+          WORK="/tmp/mkinitfs-work"
+          ROOT="${WORK}/rootfs"
+          rm -rf "$WORK"
+          mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/etc/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
+
+          # Bootstrap Alpine minirootfs x86_64 để chạy apk --arch aarch64
+          curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
+          TARBALL="$(awk '/file: alpine-minirootfs-.*-x86_64\.tar\.gz/{print $2; exit}' /tmp/rel.yaml)"
+          curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/${TARBALL}" -o /tmp/alpine.tar.gz
+          mkdir -p "${WORK}/host"
+          tar -xzf /tmp/alpine.tar.gz -C "${WORK}/host"
+          cp /etc/resolv.conf "${WORK}/host/etc/resolv.conf"
+
+          cat > "${ROOT}/etc/apk/repositories" <<EOF
+          ${ALPINE_MIRROR}/v3.24/main
+          ${ALPINE_MIRROR}/v3.24/community
+          ${PMOS_MIRROR}/v26.06
+          EOF
+
+          mount --rbind "$WORK" "${WORK}/host/work"
+          mount -t proc proc "${WORK}/host/proc"
+          mount --bind /dev "${WORK}/host/dev"
+          trap 'umount -l "${WORK}/host/dev" "${WORK}/host/proc" "${WORK}/host/work" 2>/dev/null || true' EXIT
+
+          chroot "${WORK}/host" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive \
+            --repositories-file /work/rootfs/etc/apk/repositories \
+            add postmarketos-mkinitfs busybox kmod util-linux
+
+          if [ -f work-in/kernel.apk ]; then
+            cp work-in/kernel.apk "${WORK}/kernel.apk"
+            chroot "${WORK}/host" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive add /work/kernel.apk
+          fi
+
+          # Chép deviceinfo và danh sách module của talkman nếu có
+          if [ -f device-microsoft-talkman/deviceinfo ]; then
+            cp -f device-microsoft-talkman/deviceinfo "${ROOT}/etc/deviceinfo/deviceinfo"
+          fi
+          for m in device-microsoft-talkman/*modules* device-microsoft-talkman/modules-initfs; do
+            [ -f "$m" ] && cp -f "$m" "${ROOT}/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules" && break
+          done
+
+          cp /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
+          chroot "$ROOT" /usr/bin/mkinitfs -o "/boot/initramfs-${KVER}" "${KVER}" || \
+            chroot "$ROOT" /bin/sh -c "mkinitfs -o /boot/initramfs-${KVER} ${KVER}"
+
+          cp -f "${ROOT}/boot/initramfs-${KVER}" out-initramfs/initramfs
+          ls -lh out-initramfs/initramfs
+
+      - name: Upload initramfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: talkman-initramfs-${{ github.run_number }}
+          path: out-initramfs/initramfs
+          if-no-files-found: error
+          retention-days: 3
