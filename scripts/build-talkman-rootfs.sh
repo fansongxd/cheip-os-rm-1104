@@ -22,12 +22,13 @@ HOSTNAME_="${HOSTNAME_:-lumia950}"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.24}"
 PMOS_MIRROR="${PMOS_MIRROR:-https://mirror.postmarketos.org/postmarketos}"
-PMOS_REPO="${PMOS_REPO:-master}"
+PMOS_REPO="${PMOS_REPO:-v26.06}"
 
 ARCH="${ARCH:-aarch64}"
-APK_STATIC_URL="${APK_STATIC_URL:-${ALPINE_MIRROR}/${ALPINE_BRANCH}/main/${ARCH}/apk-tools-static.apk}"
+HOST_ARCH="$(uname -m)"
+APK_STATIC_URL="${APK_STATIC_URL:-}"
 
-# Nếu muốn chạy abuild bên trong chroot (không khuyến nghị nếu direct packaging):
+KERNEL_APK="${KERNEL_APK:-${ROOT_DIR}/work-in/kernel.apk}"
 USE_ABUILD_IN_CHROOT="${USE_ABUILD_IN_CHROOT:-0}"
 
 # ==============================================================================
@@ -44,26 +45,122 @@ need curl
 
 mkdir -p "$WORK_DIR" "$OUT_DIR"
 
+HOST_ALPINE_DIR="${WORK_DIR}/.tools/alpine-host"
 APK_STATIC="${WORK_DIR}/.tools/apk.static"
 mkdir -p "$(dirname "$APK_STATIC")"
 
-# Tải apk.static nếu host không có apk
+USE_CHROOT_APK=0
+APK_BIN="/sbin/apk"
+
+resolve_apk_static_url() {
+    local arch="$1"
+    local idx_dir="${WORK_DIR}/.tools/apkindex-${arch}"
+    rm -rf "$idx_dir"
+    mkdir -p "$idx_dir"
+    curl -fsSL --retry 3 "${ALPINE_MIRROR}/${ALPINE_BRANCH}/main/${arch}/APKINDEX.tar.gz" -o "${idx_dir}/APKINDEX.tar.gz"
+    tar -xzf "${idx_dir}/APKINDEX.tar.gz" -C "$idx_dir" APKINDEX
+    local ver
+    ver="$(awk -F: '/^P:apk-tools-static$/{found=1} found && /^V:/{print $2; exit}' "${idx_dir}/APKINDEX")"
+    rm -rf "$idx_dir"
+    [[ -n "$ver" ]] || return 1
+    printf '%s\n' "${ALPINE_MIRROR}/${ALPINE_BRANCH}/main/${arch}/apk-tools-static-${ver}.apk"
+}
+
+bootstrap_chroot_apk() {
+    local arch="$1"
+    log "Fallback: tải Alpine ${ALPINE_BRANCH} minirootfs cho ${arch} để chạy apk trong chroot..."
+    rm -rf "$HOST_ALPINE_DIR"
+    mkdir -p "$HOST_ALPINE_DIR"
+    local tmp_dir tarball
+    tmp_dir="$(mktemp -d)"
+    tarball="$(curl -fsSL --retry 3 "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${arch}/latest-releases.yaml" \
+        | awk "/file: alpine-minirootfs-.*-${arch}\\.tar\\.gz/{print \$2; exit}")"
+    [[ -n "$tarball" ]] || { rm -rf "$tmp_dir"; die "Không xác định được minirootfs cho ${arch}"; }
+    curl -fsSL --retry 3 "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/${arch}/${tarball}" -o "${tmp_dir}/rootfs.tar.gz"
+    tar -xzf "${tmp_dir}/rootfs.tar.gz" -C "$HOST_ALPINE_DIR"
+    rm -rf "$tmp_dir"
+    [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "${HOST_ALPINE_DIR}/etc/resolv.conf"
+
+    local p
+    for p in /sbin/apk /usr/sbin/apk /bin/apk /usr/bin/apk; do
+        if chroot "$HOST_ALPINE_DIR" "$p" --version >/dev/null 2>&1; then
+            APK_BIN="$p"
+            USE_CHROOT_APK=1
+            log "Dùng ${APK_BIN} trong chroot minirootfs"
+            return 0
+        fi
+    done
+    die "Không tìm thấy apk chạy được trong minirootfs"
+}
+
 if ! command -v apk >/dev/null 2>&1; then
     if [[ ! -x "$APK_STATIC" ]]; then
-        log "Tải apk.static từ ${APK_STATIC_URL} ..."
-        tmp_apk="${WORK_DIR}/.tools/apk-tools-static.apk"
-        curl -fL --retry 3 -o "$tmp_apk" "$APK_STATIC_URL"
-        tar -xzf "$tmp_apk" -C "${WORK_DIR}/.tools"
-        mv -f "${WORK_DIR}/.tools/sbin/apk.static" "$APK_STATIC" 2>/dev/null || \
-            mv -f "${WORK_DIR}/.tools/apk.static" "$APK_STATIC" 2>/dev/null || \
-            die "Không tìm thấy apk.static sau khi giải nén"
-        chmod +x "$APK_STATIC"
-        rm -f "$tmp_apk"
+        url="$APK_STATIC_URL"
+        if [[ -z "$url" ]]; then
+            url="$(resolve_apk_static_url "$HOST_ARCH" || true)"
+        fi
+        if [[ -n "$url" ]]; then
+            log "Tải apk-tools-static từ ${url} ..."
+            tmp_apk="${WORK_DIR}/.tools/apk-tools-static.apk"
+            if curl -fsSL --retry 3 -o "$tmp_apk" "$url"; then
+                tar -xzf "$tmp_apk" -C "${WORK_DIR}/.tools"
+                mv -f "${WORK_DIR}/.tools/sbin/apk.static" "$APK_STATIC" 2>/dev/null || \
+                    mv -f "${WORK_DIR}/.tools/apk.static" "$APK_STATIC" 2>/dev/null || true
+                rm -f "$tmp_apk"
+                if [[ -x "$APK_STATIC" ]]; then
+                    chmod +x "$APK_STATIC"
+                fi
+            else
+                rm -f "$tmp_apk"
+            fi
+        fi
     fi
-    APK_CMD=("$APK_STATIC")
+
+    if [[ -x "$APK_STATIC" ]]; then
+        APK_CMD=("$APK_STATIC")
+    else
+        bootstrap_chroot_apk "$HOST_ARCH"
+    fi
 else
     APK_CMD=(apk)
 fi
+
+run_apk_rootfs() {
+    local rootfs="$1"
+    shift
+    if [[ "$USE_CHROOT_APK" == "1" ]]; then
+        mkdir -p "${HOST_ALPINE_DIR}/host-work" "${HOST_ALPINE_DIR}/proc" "${HOST_ALPINE_DIR}/dev"
+        mountpoint -q "${HOST_ALPINE_DIR}/host-work" || mount --rbind "$WORK_DIR" "${HOST_ALPINE_DIR}/host-work"
+        mount --make-rprivate "${HOST_ALPINE_DIR}/host-work" 2>/dev/null || true
+        mountpoint -q "${HOST_ALPINE_DIR}/proc" || mount -t proc proc "${HOST_ALPINE_DIR}/proc"
+        mountpoint -q "${HOST_ALPINE_DIR}/dev" || mount --bind /dev "${HOST_ALPINE_DIR}/dev"
+
+        local mapped_root="$rootfs"
+        case "$rootfs" in
+            "${WORK_DIR}"*) mapped_root="/host-work${rootfs#"${WORK_DIR}"}" ;;
+        esac
+
+        local args=() a
+        for a in "$@"; do
+            case "$a" in
+                "${WORK_DIR}"*) args+=("/host-work${a#"${WORK_DIR}"}") ;;
+                *)              args+=("$a") ;;
+            esac
+        done
+        chroot "$HOST_ALPINE_DIR" "$APK_BIN" --root "$mapped_root" "${args[@]}"
+    else
+        "${APK_CMD[@]}" --root "$rootfs" "$@"
+    fi
+}
+
+cleanup_host_apk_mounts() {
+    if [[ "$USE_CHROOT_APK" == "1" ]]; then
+        for mp in "${HOST_ALPINE_DIR}/host-work" "${HOST_ALPINE_DIR}/proc" "${HOST_ALPINE_DIR}/dev"; do
+            mountpoint -q "$mp" 2>/dev/null && umount -R "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        done
+    fi
+}
+trap cleanup_host_apk_mounts EXIT
 
 # ==============================================================================
 # 3. KHỞI TẠO ROOTFS VÀ CẤU HÌNH REPOSITORY
@@ -85,15 +182,10 @@ cat > "${ROOTFS}/etc/apk/arch" <<EOF
 ${ARCH}
 EOF
 
-# Khóa APK
-if [[ -f /etc/apk/keys/alpine-devel@lists.alpinelinux.org-*.rsa.pub ]]; then
-    :
-fi
 mkdir -p "${ROOTFS}/etc/apk/keys"
 
-# Copy key có sẵn từ host nếu có (tránh lỗi verify)
 shopt -s nullglob
-for k in /etc/apk/keys/*.pub; do
+for k in /etc/apk/keys/*.pub "${HOST_ALPINE_DIR}/etc/apk/keys"/*.pub; do
     cp -f "$k" "${ROOTFS}/etc/apk/keys/" || true
 done
 shopt -u nullglob
@@ -101,8 +193,6 @@ shopt -u nullglob
 # ==============================================================================
 # 4. CÀI PACKAGE TRỰC TIẾP VÀO ROOTFS (KHÔNG DÙNG ABUILD)
 # ==============================================================================
-# Lưu ý: Không cài alpine-sdk / build-base / devicepkg-dev vào rootfs cuối
-# để tránh phình rootfs (~415 MiB) và tránh gọi /usr/bin/abuild ngoài ý muốn.
 PACKAGES=(
     alpine-base
     alpine-release
@@ -123,8 +213,6 @@ PACKAGES=(
     "${DEVICE_PKG}"
 )
 
-# Nếu package không có trong repo (ví dụ DEVICE_PKG chưa lên repo), bỏ qua và
-# đóng gói trực tiếp từ DEVICE_DIR ở bước 5.
 if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
     FILTERED_PKGS=()
     for pkg in "${PACKAGES[@]}"; do
@@ -135,8 +223,8 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
 fi
 
 log "Cài đặt ${#PACKAGES[@]} gói vào rootfs..."
-"${APK_CMD[@]}" add \
-    --root "$ROOTFS" \
+run_apk_rootfs "$ROOTFS" add \
+    --arch "$ARCH" \
     --initdb \
     --no-cache \
     --allow-untrusted \
@@ -144,8 +232,8 @@ log "Cài đặt ${#PACKAGES[@]} gói vào rootfs..."
     --keys-dir "${ROOTFS}/etc/apk/keys" \
     "${PACKAGES[@]}" || {
         log "Cài đặt gói đầy đủ thất bại, thử lại không có postmarketos-base-systemd..."
-        "${APK_CMD[@]}" add \
-            --root "$ROOTFS" \
+        run_apk_rootfs "$ROOTFS" add \
+            --arch "$ARCH" \
             --initdb \
             --no-cache \
             --allow-untrusted \
@@ -154,15 +242,22 @@ log "Cài đặt ${#PACKAGES[@]} gói vào rootfs..."
             alpine-base openssh ca-certificates bash shadow util-linux
     }
 
+if [[ -n "$KERNEL_APK" && -f "$KERNEL_APK" ]]; then
+    log "Cài kernel APK từ ${KERNEL_APK}..."
+    cp -f "$KERNEL_APK" "${WORK_DIR}/kernel-override.apk"
+    run_apk_rootfs "$ROOTFS" add \
+        --arch "$ARCH" \
+        --no-cache \
+        --allow-untrusted \
+        "${WORK_DIR}/kernel-override.apk" || log "CẢNH BÁO: cài kernel APK thất bại"
+fi
+
 # ==============================================================================
 # 5. ĐÓNG GÓI TRỰC TIẾP TỪ DEVICE_DIR (NO-ABUILD)
 # ==============================================================================
-# Thay vì gọi `abuild -r`, copy trực tiếp file thiết bị, firmware, kernel,
-# modules, udev rules, deviceinfo... vào rootfs.
 if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
     log "Direct packaging từ DEVICE_DIR=${DEVICE_DIR} (không dùng abuild)..."
 
-    # Nếu có thư mục files/ hoặc rootfs-overlay/ trong DEVICE_DIR
     for overlay in \
         "${DEVICE_DIR}/files" \
         "${DEVICE_DIR}/rootfs-overlay" \
@@ -174,7 +269,6 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
         fi
     done
 
-    # Copy kernel / initramfs / firmware / modules nếu có
     if [[ -d "${DEVICE_DIR}/boot" ]]; then
         mkdir -p "${ROOTFS}/boot"
         cp -a "${DEVICE_DIR}/boot"/. "${ROOTFS}/boot"/
@@ -203,7 +297,6 @@ cat > "${ROOTFS}/etc/hosts" <<EOF
 ::1         localhost ip6-localhost ip6-loopback
 EOF
 
-# Tạo user nếu chưa có
 if ! grep -q "^${PHONE_USER}:" "${ROOTFS}/etc/passwd" 2>/dev/null; then
     echo "${PHONE_USER}:x:1000:1000:${PHONE_USER}:/home/${PHONE_USER}:/bin/sh" >> "${ROOTFS}/etc/passwd"
     echo "${PHONE_USER}:x:1000:" >> "${ROOTFS}/etc/group"
@@ -214,10 +307,8 @@ fi
 mkdir -p "${ROOTFS}/home/${PHONE_USER}"
 chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}" 2>/dev/null || true
 
-# Thiết lập mật khẩu
 if [[ -n "$PHONE_PASSWORD_HASH" ]]; then
     log "Dùng PHONE_PASSWORD_HASH có sẵn"
-    # Cập nhật shadow trực tiếp
     python3 - "$ROOTFS/etc/shadow" "$PHONE_USER" "$PHONE_PASSWORD_HASH" <<'PY'
 import sys
 path, user, h = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -267,7 +358,6 @@ else
     log "Không có mật khẩu (PHONE_PASSWORD/HASH rỗng), giữ khóa tài khoản ${PHONE_USER}"
 fi
 
-# Cấp quyền sudo/doas cho user
 if [[ -d "${ROOTFS}/etc/sudoers.d" ]]; then
     echo "${PHONE_USER} ALL=(ALL) NOPASSWD:ALL" > "${ROOTFS}/etc/sudoers.d/90-${PHONE_USER}"
     chmod 440 "${ROOTFS}/etc/sudoers.d/90-${PHONE_USER}"
@@ -276,7 +366,6 @@ if [[ -d "${ROOTFS}/etc/doas.d" ]]; then
     echo "permit nopass ${PHONE_USER} as root" > "${ROOTFS}/etc/doas.d/${PHONE_USER}.conf"
 fi
 
-# Cài SSH public key
 if [[ -n "$PHONE_SSH_PUBKEY" ]]; then
     log "Cài đặt PHONE_SSH_PUBKEY"
     mkdir -p "${ROOTFS}/home/${PHONE_USER}/.ssh" "${ROOTFS}/root/.ssh"
@@ -287,7 +376,6 @@ if [[ -n "$PHONE_SSH_PUBKEY" ]]; then
     chown -R 1000:1000 "${ROOTFS}/home/${PHONE_USER}/.ssh" 2>/dev/null || true
 fi
 
-# Bật sshd (OpenRC hoặc systemd)
 if [[ -d "${ROOTFS}/etc/runlevels/default" ]]; then
     ln -sf /etc/init.d/sshd "${ROOTFS}/etc/runlevels/default/sshd" || true
 fi
@@ -300,20 +388,15 @@ fi
 # ==============================================================================
 # 7. (TÙY CHỌN) CHẠY ABUILD TRONG CHROOT NẾU THỰC SỰ CẦN
 # ==============================================================================
-# Trước đây lỗi exit 127 xảy ra vì gọi `/usr/bin/abuild` trên host hoặc trong
-# chroot không có abuild. Ở đây nếu bật USE_ABUILD_IN_CHROOT=1, ta cài abuild
-# vào CHÍNH rootfs rồi gọi qua chroot, không gọi trên host.
 if [[ "$USE_ABUILD_IN_CHROOT" == "1" ]]; then
     log "USE_ABUILD_IN_CHROOT=1: cài abuild vào rootfs và chạy trong chroot"
-    "${APK_CMD[@]}" add --root "$ROOTFS" --no-cache --allow-untrusted \
+    run_apk_rootfs "$ROOTFS" add --arch "$ARCH" --no-cache --allow-untrusted \
         --repositories-file "${ROOTFS}/etc/apk/repositories" \
         --keys-dir "${ROOTFS}/etc/apk/keys" \
         abuild alpine-sdk devicepkg-dev
 
-    # Kiểm tra abuild tồn tại trong rootfs trước khi gọi
     [[ -x "${ROOTFS}/usr/bin/abuild" ]] || die "Không tìm thấy ${ROOTFS}/usr/bin/abuild sau khi cài!"
 
-    # Nếu kiến trúc khác host, cần qemu-user-static
     if [[ "$ARCH" != "$(uname -m)" ]]; then
         need qemu-${ARCH}-static
         cp -f "$(command -v qemu-${ARCH}-static)" "${ROOTFS}/usr/bin/"
@@ -345,7 +428,6 @@ rm -rf "${ROOTFS}/tmp"/* || true
 mkdir -p "${ROOTFS}/dev" "${ROOTFS}/proc" "${ROOTFS}/sys" "${ROOTFS}/tmp"
 chmod 1777 "${ROOTFS}/tmp"
 
-# Đảm bảo có /etc/resolv.conf
 [[ -e "${ROOTFS}/etc/resolv.conf" ]] || echo "nameserver 1.1.1.1" > "${ROOTFS}/etc/resolv.conf"
 
 # ==============================================================================
@@ -356,7 +438,6 @@ log "Tạo ảnh ext4 ${IMG_PATH} (${ROOTFS_SIZE_MB} MiB, label=${ROOTFS_LABEL})
 rm -f "$IMG_PATH"
 truncate -s "${ROOTFS_SIZE_MB}M" "$IMG_PATH"
 
-# mke2fs hỗ trợ -d để copy trực tiếp thư mục vào ảnh, tránh lỗi mount loop trong CI
 if mke2fs -V 2>&1 | grep -q '1\.[0-9]'; then
     mke2fs -t ext4 -F -L "$ROOTFS_LABEL" -d "$ROOTFS" "$IMG_PATH"
 else
@@ -364,7 +445,6 @@ else
     log "CẢNH BÁO: e2fsprogs cũ không hỗ trợ -d; cần mount loop để copy rootfs."
 fi
 
-# Nén tùy chọn nếu có zstd/gzip
 if command -v zstd >/dev/null 2>&1; then
     log "Nén ảnh bằng zstd..."
     zstd -T0 -f "$IMG_PATH" -o "${IMG_PATH}.zst"
