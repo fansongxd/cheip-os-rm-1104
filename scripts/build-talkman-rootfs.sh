@@ -327,15 +327,16 @@ if [[ -n "$DEVICE_DIR" && -d "$DEVICE_DIR" ]]; then
     fi
 fi
 
-# Đảm bảo /sbin/init tồn tại (ưu tiên systemd nếu có)
-if [[ ! -e "${ROOTFS}/sbin/init" ]]; then
-    if [[ -x "${ROOTFS}/usr/lib/systemd/systemd" ]]; then
-        ln -sf /usr/lib/systemd/systemd "${ROOTFS}/sbin/init"
-    elif [[ -x "${ROOTFS}/lib/systemd/systemd" ]]; then
-        ln -sf /lib/systemd/systemd "${ROOTFS}/sbin/init"
-    elif [[ -x "${ROOTFS}/sbin/init-openrc" ]]; then
-        ln -sf /sbin/init-openrc "${ROOTFS}/sbin/init"
-    fi
+# Đảm bảo /sbin/init trỏ tới file thực tồn tại (ưu tiên systemd)
+rm -f "${ROOTFS}/sbin/init"
+if [[ -x "${ROOTFS}/usr/lib/systemd/systemd" ]]; then
+    ln -sf /usr/lib/systemd/systemd "${ROOTFS}/sbin/init"
+elif [[ -x "${ROOTFS}/lib/systemd/systemd" ]]; then
+    ln -sf /lib/systemd/systemd "${ROOTFS}/sbin/init"
+elif [[ -x "${ROOTFS}/bin/systemd" ]]; then
+    ln -sf /bin/systemd "${ROOTFS}/sbin/init"
+elif [[ -x "${ROOTFS}/bin/busybox" ]]; then
+    ln -sf /bin/busybox "${ROOTFS}/sbin/init"
 fi
 
 # ==============================================================================
