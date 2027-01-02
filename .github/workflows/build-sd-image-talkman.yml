@@ -48,13 +48,13 @@ jobs:
           mkdir -p in/init in/root out
           gh run download "$INIT_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'talkman-initramfs-*' --dir in/init
           gh run download "$ROOT_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'talkman-rootfs-*'    --dir in/root
-          echo "== initramfs run $INIT_RUN"; find in/init -type f | sort | head -30
-          echo "== rootfs run $ROOT_RUN";    find in/root -type f | sort | head -30
+          echo "== initramfs run $INIT_RUN"; find in/init -type f -not -path '*/dtbs/*' | sort | sed -n '1,30p'
+          echo "== rootfs run $ROOT_RUN";    find in/root -type f | sort | sed -n '1,30p'
 
       - name: Locate the files
         run: |
           set -euo pipefail
-          one() { local f; f="$(find "$1" -type f -name "$2" -not -path '*/dtbs/*.dtbo' | sort | head -n1)"; [ -n "$f" ] || { echo "::error::no $2 under $1"; exit 1; }; echo "$f"; }
+          one() { local f; f="$(find "$1" -type f -name "$2" -not -path '*/dtbs/*.dtbo' | sort | sed -n 1p)"; [ -n "$f" ] || { echo "::error::no $2 under $1"; exit 1; }; echo "$f"; }
           INITRAMFS="$(one in/init initramfs)"
           VMLINUZ="$(one in/init vmlinuz)"
           DTB="$(one in/init msm8992-msft-lumia-octagon-talkman.dtb)"
@@ -72,7 +72,7 @@ jobs:
         run: |
           # The initramfs and the root image each carry /lib/modules/<release>; vmlinuz must be that release.
           rel_root="$( { debugfs -R 'ls -p /lib/modules' "$ROOTIMG" 2>/dev/null; debugfs -R 'ls -p /usr/lib/modules' "$ROOTIMG" 2>/dev/null; } | awk -F/ 'NF>5 && $6 !~ /^\.{1,2}$/ && $6!="" {print $6}' | sort -u | tr '\n' ' ' || true)"
-          rel_init="$(grep -aoE 'kernel [0-9]+\.[0-9]+\.[0-9]+[^: ]*' "$(dirname "$INITRAMFS")/modules-report.txt" 2>/dev/null | head -1 | cut -d' ' -f2 || true)"
+          rel_init="$(grep -aoE 'kernel [0-9]+\.[0-9]+\.[0-9]+[^: ]*' "$(dirname "$INITRAMFS")/modules-report.txt" 2>/dev/null | sed -n 1p | cut -d' ' -f2 || true)"
           echo "modules in the root image : ${rel_root:-(none found)}"
           echo "kernel of the initramfs    : ${rel_init:-(unknown)}"
           if [ -n "$rel_init" ] && [ -n "$rel_root" ] && ! printf '%s' " $rel_root" | grep -q -- "${rel_init}"; then
