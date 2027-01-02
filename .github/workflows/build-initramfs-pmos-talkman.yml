@@ -12,6 +12,13 @@ on:
       kernel_apk_sha256:
         description: "Kernel APK SHA-256 (required if URL is set)"
         default: ""
+      pmos_key_sha256:
+        description: "SHA-256 of the postmarketOS package signing key file (pins the key; empty = accept the key from the URL below and print its hash)"
+        default: ""
+      allow_untrusted:
+        description: "Install packages WITHOUT checking their signatures (apk --allow-untrusted). Only for debugging"
+        type: boolean
+        default: false
       mkinitfs_flags:
         description: "Flags for mkinitfs (its help text is in mkinitfs.log). -no-bootdeploy left nothing in /boot"
         default: "-d /boot"
@@ -51,8 +58,12 @@ jobs:
         env:
           KVER: ${{ inputs.kernel_version }}
           MKFLAGS: ${{ inputs.mkinitfs_flags }}
-          PMOS_MIRROR: "http://mirror.postmarketos.org/postmarketos"
-          ALPINE_MIRROR: "http://dl-cdn.alpinelinux.org/alpine"
+          PMOS_MIRROR: "https://mirror.postmarketos.org/postmarketos"
+          ALPINE_MIRROR: "https://dl-cdn.alpinelinux.org/alpine"
+          # postmarketOS signs its repository with this key (pmbootstrap ships the same file)
+          PMOS_KEY_URL: "https://gitlab.postmarketos.org/postmarketOS/pmbootstrap/-/raw/master/pmb/data/keys/build.postmarketos.org.rsa.pub"
+          PMOS_KEY_SHA256: ${{ inputs.pmos_key_sha256 }}
+          ALLOW_UNTRUSTED: ${{ inputs.allow_untrusted }}
           SRC_DIR: ${{ github.workspace }}
         run: |
           sudo -E bash - <<'EOF'
@@ -65,9 +76,14 @@ jobs:
           chmod 1777 "$ROOT/tmp"
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
 
-          curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
+          CURL="curl -fsSL --proto =https --proto-redir =https"
+          $CURL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
           TARBALL="$(awk '/file: alpine-minirootfs-.*-x86_64\.tar\.gz/{print $2; exit}' /tmp/rel.yaml)"
-          curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/${TARBALL}" -o /tmp/alpine.tar.gz
+          $CURL "${ALPINE_MIRROR}/v3.24/releases/x86_64/${TARBALL}" -o /tmp/alpine.tar.gz
+          # the list names the tarball's SHA-256 (both fetched over HTTPS from the Alpine CDN)
+          TAR_SHA="$(awk -v f="$TARBALL" '$1=="file:"{hit=($2==f)} hit && $1=="sha256:"{print $2; exit}' /tmp/rel.yaml)"
+          [ -n "$TAR_SHA" ] || { echo "ERROR: no sha256 for ${TARBALL} in latest-releases.yaml" >&2; exit 1; }
+          echo "${TAR_SHA}  /tmp/alpine.tar.gz" | sha256sum -c -
           tar -xzf /tmp/alpine.tar.gz -C "$HOST"
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
           [ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${HOST}/etc/resolv.conf"
@@ -102,6 +118,29 @@ jobs:
           ${PMOS_MIRROR}/v26.06
           REPOS
 
+          # Package signatures. apk checks them against ROOT/etc/apk/keys.
+          # 1. Alpine's keys: the minirootfs ships them (alpine-keys), and was checked against its SHA-256 above.
+          # 2. postmarketOS's key: fetched over HTTPS; pinned by PMOS_KEY_SHA256 when that is set.
+          APK_TRUST=""
+          if [ "${ALLOW_UNTRUSTED:-false}" = "true" ]; then
+            APK_TRUST="--allow-untrusted"
+            echo "WARNING: allow_untrusted is on: package signatures are NOT checked" >&2
+          else
+            cp -f "${HOST}"/etc/apk/keys/*.pub "${ROOT}/etc/apk/keys/"
+            $CURL "$PMOS_KEY_URL" -o "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub"
+            head -n1 "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub" | grep -q -- '-----BEGIN PUBLIC KEY-----' \
+              || { echo "ERROR: the postmarketOS key from ${PMOS_KEY_URL} is not a PEM public key" >&2; exit 1; }
+            KEY_SHA="$(sha256sum "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub" | cut -d' ' -f1)"
+            echo "== postmarketOS signing key sha256: ${KEY_SHA}"
+            if [ -n "${PMOS_KEY_SHA256:-}" ]; then
+              [ "$KEY_SHA" = "$PMOS_KEY_SHA256" ] || { echo "ERROR: the postmarketOS key does not match pmos_key_sha256 (${PMOS_KEY_SHA256})" >&2; exit 1; }
+              echo "   matches the pinned pmos_key_sha256"
+            else
+              echo "WARNING: pmos_key_sha256 is empty, so this key is trusted on first use. Compare the hash above with another source (for example the pmbootstrap repo or a pmOS install) and pass it as pmos_key_sha256." >&2
+            fi
+            { echo "### Package signing"; echo "postmarketOS key sha256: \`${KEY_SHA}\`"; echo "pinned: ${PMOS_KEY_SHA256:-no (trusted on first use)}"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+
           mount --rbind "$WORK" "${HOST}/work"
           mount --make-rprivate "${HOST}/work" 2>/dev/null || true
           mount -t proc proc "${HOST}/proc"
@@ -118,13 +157,13 @@ jobs:
           # postmarketos-initramfs holds init.sh, init_functions.sh and the mkinitfs file/dir lists
           # (CI run 53299356483: without it mkinitfs logged "Unable to find dir" for all of them and
           # built an 18-entry archive with no /init). Source: pmaports APKBUILD, UNVERIFIED for v26.06.
-          chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
+          chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb ${APK_TRUST} --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
             add postmarketos-initramfs postmarketos-mkinitfs busybox kmod util-linux
 
           if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
             cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
-            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive --no-scripts add /work/kernel.apk
+            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs ${APK_TRUST} --no-interactive --no-scripts add /work/kernel.apk
           fi
 
           install_unshare_shim "$ROOT"
