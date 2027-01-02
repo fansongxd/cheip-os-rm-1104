@@ -109,11 +109,18 @@ jobs:
           mount -t tmpfs -o size=512m tmpfs "${ROOT}/tmp"
           mount -t proc proc "${ROOT}/proc"
           mount --bind /dev "${ROOT}/dev"
-          trap 'umount -R "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
+          # boot-deploy runs `df /boot`; busybox df fails with "can't find mount point" when /boot is
+          # a plain directory (CI run 53297149394). A bind mount onto itself makes it a mount point.
+          mkdir -p "${ROOT}/boot"
+          mount --bind "${ROOT}/boot" "${ROOT}/boot"
+          trap 'umount -R "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
+          # postmarketos-initramfs holds init.sh, init_functions.sh and the mkinitfs file/dir lists
+          # (CI run 53299356483: without it mkinitfs logged "Unable to find dir" for all of them and
+          # built an 18-entry archive with no /init). Source: pmaports APKBUILD, UNVERIFIED for v26.06.
           chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
-            add postmarketos-mkinitfs busybox kmod util-linux
+            add postmarketos-initramfs postmarketos-mkinitfs busybox kmod util-linux
 
           if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
             cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
@@ -137,6 +144,8 @@ jobs:
           done
           if [ -n "$DEVINFO_SRC" ]; then
             cp -f "$DEVINFO_SRC" "${ROOT}/usr/share/deviceinfo/deviceinfo"
+            # 00-initramfs-base.files lists /etc/deviceinfo (CI run 53299720861: "failed to stat file")
+            cp -f "$DEVINFO_SRC" "${ROOT}/etc/deviceinfo"
           else
             echo "ERROR: deviceinfo not found for talkman" >&2
             exit 1
@@ -147,6 +156,9 @@ jobs:
           done
 
           [ -f /usr/bin/qemu-aarch64-static ] && cp -f /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
+          # apk ran with --no-scripts, so busybox never made its applet links (grep, basename, ...).
+          # CI run 53290786859: boot-deploy stopped with "grep: not found" / "basename: not found" (exit 127).
+          chroot "$ROOT" /bin/busybox --install -s
           CHECK="${SRC_DIR}/scripts/talkman-initramfs-check.sh"
           OUT="${SRC_DIR}/out-initramfs"
           mkdir -p "${OUT}/boot"
@@ -174,6 +186,44 @@ jobs:
           # CI run of 2027-01-02: with -no-bootdeploy mkinitfs exited 0 after 0.2 s and left nothing
           # in /boot. UNVERIFIED reading: it builds the archives in a temp dir that boot-deploy
           # normally copies into /boot. So boot-deploy stays ON; the mkinitfs_flags input changes this.
+          # The pmOS file lists name merged-usr paths (/usr/sbin/losetup); this Alpine root keeps them in
+          # /sbin, /bin (CI run 53300215268: "failed to stat file /usr/sbin/losetup"). Copy each missing
+          # listed file from its other location, and report what is still missing, in ONE pass.
+          relink_lists() {
+            local r="$1" lst line p b alt fixed=0 gone=0
+            : > "${OUT}/filelist-missing.txt"
+            for lst in "$r"/usr/share/mkinitfs/files/*.files "$r"/etc/mkinitfs/files/*.files \
+                       "$r"/usr/share/mkinitfs/files-extra/*.files "$r"/etc/mkinitfs/files-extra/*.files; do
+              [ -f "$lst" ] || continue
+              while IFS= read -r line || [ -n "$line" ]; do
+                p="${line%%#*}"; p="${p%"${p##*[![:space:]]}"}"; p="${p#"${p%%[![:space:]]*}"}"
+                p="${p%%:*}"   # lines are "source" or "source:destination"; only the source has to exist
+                case "$p" in /*) ;; *) continue ;; esac
+                case "$p" in *[\*\?\[]*) continue ;; esac
+                if [ -e "${r}${p}" ] || [ -L "${r}${p}" ] || [ -e "${r}${p}.zst" ]; then continue; fi
+                b="${p##*/}"; alt=""
+                for c in "/sbin/$b" "/usr/sbin/$b" "/bin/$b" "/usr/bin/$b" "/lib/${p#/usr/lib/}" "/usr/lib/${p#/lib/}"; do
+                  [ "$c" = "$p" ] && continue
+                  if [ -f "${r}${c}" ] || [ -L "${r}${c}" ]; then alt="$c"; break; fi
+                done
+                if [ -z "$alt" ]; then
+                  # last resort: the same file name anywhere in the usual places (e.g. eudev keeps udev.conf in /etc/udev)
+                  alt="$(cd "$r" && find etc usr/lib lib usr/sbin sbin usr/bin bin -name "$b" \( -type f -o -type l \) \
+                           -not -path 'usr/share/*' -print -quit 2>/dev/null || true)"
+                  [ -n "$alt" ] && alt="/$alt"
+                fi
+                if [ -n "$alt" ] && chroot "$r" /bin/sh -c 'mkdir -p "$(dirname "$2")" && cp -L "$1" "$2"' _ "$alt" "$p" 2>/dev/null; then
+                  echo "  relinked $p <- $alt"; fixed=$((fixed+1))
+                else
+                  echo "$p   (listed in ${lst#"$r"})" >> "${OUT}/filelist-missing.txt"; gone=$((gone+1))
+                fi
+              done < "$lst"
+            done
+            echo "== file lists: $fixed copied from another location, $gone still missing"
+            cat "${OUT}/filelist-missing.txt"
+          }
+          relink_lists "$ROOT"
+
           MKLOG="${OUT}/mkinitfs.log"
           MKFLAGS="${MKFLAGS:--d /boot}"
           case "$MKFLAGS" in
