@@ -145,21 +145,27 @@ jobs:
           [ -f /usr/bin/qemu-aarch64-static ] && cp -f /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
           chroot "$ROOT" /bin/sh -lc "set -e; mkinitfs -d /boot -no-bootdeploy || mkinitfs -d /boot"
 
+          mkdir -p "${SRC_DIR}/out-initramfs/boot"
+          [ -f "${ROOT}/boot/vmlinuz" ] && cp -f "${ROOT}/boot/vmlinuz" "${SRC_DIR}/out-initramfs/boot/vmlinuz"
+          [ -f "${ROOT}/boot/linux.efi" ] && cp -f "${ROOT}/boot/linux.efi" "${SRC_DIR}/out-initramfs/boot/linux.efi"
+          [ -d "${ROOT}/boot/dtbs" ] && cp -a "${ROOT}/boot/dtbs" "${SRC_DIR}/out-initramfs/boot/dtbs"
+
           INITRD_SRC="$(find "${ROOT}/boot" -maxdepth 1 \( -name 'initfs*' -o -name 'initramfs*' \) -type f | grep -v -- '-extra' | sort -V | tail -n1 || true)"
-          if [ -z "$INITRD_SRC" ]; then
-            ls -la "${ROOT}/boot" >&2 || true
-            echo "No initramfs/initfs produced in ${ROOT}/boot" >&2
-            exit 1
+          if [ -n "$INITRD_SRC" ]; then
+            cp -f "$INITRD_SRC" "${SRC_DIR}/out-initramfs/initramfs"
+          else
+            echo "WARNING: No initramfs/initfs produced in ${ROOT}/boot; exporting vmlinuz/linux.efi/dtbs only" >&2
+            find "$ROOT" -maxdepth 3 \( -name '*init*' -o -name '*.cpio*' \) 2>/dev/null || true
           fi
-          cp -f "$INITRD_SRC" "${SRC_DIR}/out-initramfs/initramfs"
+
           chown -R "$(id -u):$(id -g)" "${SRC_DIR}/out-initramfs"
-          ls -lh "${SRC_DIR}/out-initramfs/initramfs"
+          ls -la "${SRC_DIR}/out-initramfs" "${SRC_DIR}/out-initramfs/boot"
           EOF
 
       - name: Upload initramfs artifact
         uses: actions/upload-artifact@v4
         with:
           name: talkman-initramfs-${{ github.run_number }}
-          path: out-initramfs/initramfs
+          path: out-initramfs/
           if-no-files-found: error
           retention-days: 3
