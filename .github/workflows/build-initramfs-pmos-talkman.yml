@@ -13,7 +13,7 @@ on:
         description: "Kernel APK SHA-256 (required if URL is set)"
         default: ""
       pmos_key_sha256:
-        description: "SHA-256 of the postmarketOS package signing key file (pins the key; empty = accept the key from the URL below and print its hash)"
+        description: "SHA-256 of the postmarketOS package signing key file. Empty = the value pinned in this workflow. Set it only after a key rotation"
         default: ""
       allow_untrusted:
         description: "Install packages WITHOUT checking their signatures (apk --allow-untrusted). Only for debugging"
@@ -65,7 +65,9 @@ jobs:
           # The first repo that works is used.
           PMOS_KEY_REPOS: "https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git https://gitlab.com/postmarketOS/pmbootstrap.git"
           ALPINE_KEYS_URL: "https://gitlab.alpinelinux.org/alpine/aports/-/raw/master/main/alpine-keys"
-          PMOS_KEY_SHA256: ${{ inputs.pmos_key_sha256 }}
+          # Pinned after CI run 53305759767 (key taken from the official pmbootstrap repo over HTTPS; the hash
+          # was not compared with a second source). The pmos_key_sha256 input overrides it, e.g. after a key rotation.
+          PMOS_KEY_SHA256: ${{ inputs.pmos_key_sha256 || 'b70e6ffc64a652d63aee0c28cb9ecb2ca3b49d759ca7a023bcb854d08780964b' }}
           ALLOW_UNTRUSTED: ${{ inputs.allow_untrusted }}
           SRC_DIR: ${{ github.workspace }}
         run: |
