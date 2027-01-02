@@ -124,7 +124,7 @@ cmd_collect() {
   fi
   err "WARNING: no initramfs/initfs file in $boot"
   err "== anything else that looks like one, in the whole build root"
-  find "$root" -xdev \( -path "$root/proc" -o -path "$root/dev" -o -path "$root/sys" \) -prune -o \
+  find "$root" \( -path "$root/proc" -o -path "$root/dev" -o -path "$root/sys" \) -prune -o \
        -type f \( -name 'initramfs*' -o -name 'initfs*' -o -name '*.cpio*' \) -print 2>/dev/null | head -20 >&2 || true
   # UNVERIFIED hypothesis: boot-deploy folded the initramfs into linux.efi (a UKI)
   uki="$boot/linux.efi"
