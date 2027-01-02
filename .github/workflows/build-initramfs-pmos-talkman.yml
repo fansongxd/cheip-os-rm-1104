@@ -202,7 +202,13 @@ jobs:
 
           if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
             cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
-            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs ${APK_TRUST} --no-interactive --no-scripts add /work/kernel.apk
+            # This kernel apk is NOT from the Alpine/pmOS repositories (CI run 53305353145: it is a release
+            # of a private GitHub repo, so "UNTRUSTED signature" with the pmOS key). It cannot be checked
+            # against a key we trust. It is pinned by kernel_apk_sha256 (checked when it was downloaded).
+            # Everything else above and below is still signature-checked.
+            echo "== kernel apk signature entry: $( { tar -tzf "${WORK}/kernel.apk" 2>/dev/null || true; } | grep -m1 '^\.SIGN\.' || echo 'none')"
+            echo "WARNING: kernel.apk is installed without a trusted signature; the only check is kernel_apk_sha256 (sha256 $(sha256sum "${WORK}/kernel.apk" | cut -d' ' -f1))" >&2
+            chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --allow-untrusted --no-interactive --no-scripts add /work/kernel.apk
           fi
 
           install_unshare_shim "$ROOT"
