@@ -109,7 +109,11 @@ jobs:
           mount -t tmpfs -o size=512m tmpfs "${ROOT}/tmp"
           mount -t proc proc "${ROOT}/proc"
           mount --bind /dev "${ROOT}/dev"
-          trap 'umount -R "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
+          # boot-deploy runs `df /boot`; busybox df fails with "can't find mount point" when /boot is
+          # a plain directory (CI run 53297149394). A bind mount onto itself makes it a mount point.
+          mkdir -p "${ROOT}/boot"
+          mount --bind "${ROOT}/boot" "${ROOT}/boot"
+          trap 'umount -R "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
           chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
