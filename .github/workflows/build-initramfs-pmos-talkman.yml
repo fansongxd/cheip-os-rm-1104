@@ -197,6 +197,7 @@ jobs:
               [ -f "$lst" ] || continue
               while IFS= read -r line || [ -n "$line" ]; do
                 p="${line%%#*}"; p="${p%"${p##*[![:space:]]}"}"; p="${p#"${p%%[![:space:]]*}"}"
+                p="${p%%:*}"   # lines are "source" or "source:destination"; only the source has to exist
                 case "$p" in /*) ;; *) continue ;; esac
                 case "$p" in *[\*\?\[]*) continue ;; esac
                 if [ -e "${r}${p}" ] || [ -L "${r}${p}" ] || [ -e "${r}${p}.zst" ]; then continue; fi
@@ -205,6 +206,12 @@ jobs:
                   [ "$c" = "$p" ] && continue
                   if [ -f "${r}${c}" ] || [ -L "${r}${c}" ]; then alt="$c"; break; fi
                 done
+                if [ -z "$alt" ]; then
+                  # last resort: the same file name anywhere in the usual places (e.g. eudev keeps udev.conf in /etc/udev)
+                  alt="$(cd "$r" && find etc usr/lib lib usr/sbin sbin usr/bin bin -name "$b" \( -type f -o -type l \) \
+                           -not -path 'usr/share/*' -print -quit 2>/dev/null || true)"
+                  [ -n "$alt" ] && alt="/$alt"
+                fi
                 if [ -n "$alt" ] && chroot "$r" /bin/sh -c 'mkdir -p "$(dirname "$2")" && cp -L "$1" "$2"' _ "$alt" "$p" 2>/dev/null; then
                   echo "  relinked $p <- $alt"; fixed=$((fixed+1))
                 else
