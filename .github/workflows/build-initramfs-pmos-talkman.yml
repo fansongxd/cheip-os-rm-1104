@@ -147,6 +147,9 @@ jobs:
           done
 
           [ -f /usr/bin/qemu-aarch64-static ] && cp -f /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
+          # apk ran with --no-scripts, so busybox never made its applet links (grep, basename, ...).
+          # CI run 53290786859: boot-deploy stopped with "grep: not found" / "basename: not found" (exit 127).
+          chroot "$ROOT" /bin/busybox --install -s
           CHECK="${SRC_DIR}/scripts/talkman-initramfs-check.sh"
           OUT="${SRC_DIR}/out-initramfs"
           mkdir -p "${OUT}/boot"
