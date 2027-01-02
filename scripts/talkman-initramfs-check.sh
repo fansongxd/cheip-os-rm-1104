@@ -232,17 +232,23 @@ cmd_verify() {
     bad "no busybox and no switch_root in stage 1"
   fi
 
-  # stage 2: only demanded when stage 1 itself talks about it (UNVERIFIED: my memory is that pmOS needs it on pmOS_boot)
+  # stage 2. pmOS init.sh mentions initramfs-extra; newer mkinitfs may fold the extra files into the one
+  # archive (UNVERIFIED which, for this build): look for the 2nd-stage scripts themselves.
   if grep -rqaI 'initramfs-extra' "$t/s1" 2>/dev/null; then
+    err "   init script lines that mention initramfs-extra:"
+    grep -rnaI 'initramfs-extra' "$t/s1" 2>/dev/null | head -12 | cut -c1-200 | sed 's/^/     /' >&2 || true
     if [ -s "$out/initramfs-extra" ]; then
       ok "initramfs-extra present ($(stat -c%s "$out/initramfs-extra") bytes): copy it to pmOS_boot next to initramfs"
       unpack "$out/initramfs-extra" "$t/s2" || soft "cannot unpack initramfs-extra"
+    elif [ -e "$t/s1/init_2nd.sh" ] && [ -e "$t/s1/init_functions_2nd.sh" ]; then
+      ok "no separate initramfs-extra, but init_2nd.sh and init_functions_2nd.sh are inside initramfs (one merged archive; UNVERIFIED that init.sh then skips loading initramfs-extra)"
     else
-      bad "stage 1 refers to initramfs-extra, but mkinitfs left none: the boot stops before switch_root"
+      bad "stage 1 refers to initramfs-extra, mkinitfs left none, and the 2nd-stage scripts are not inside initramfs: the boot stops before switch_root"
     fi
   else
     soft "stage 1 never mentions initramfs-extra (single-stage initramfs, or other naming)"
   fi
+  n="$(find "$t/s1" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null | cut -c1-300)"; err "   top level of initramfs: $n"
 
   stages=("$t/s1"); if [ -d "$t/s2" ]; then stages+=("$t/s2"); fi
   if grep -rqaI 'pmOS_root' "${stages[@]}" 2>/dev/null; then ok "the init scripts look for the label pmOS_root"
