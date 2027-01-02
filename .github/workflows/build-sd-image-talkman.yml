@@ -95,7 +95,7 @@ jobs:
               insmod fat
               insmod search_label
               search --no-floppy --label pmOS_boot --set=root
-              linux /vmlinuz earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos.debug-shell pmos_rootfsopts=defaults
+              linux /Image earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos.debug-shell pmos_rootfsopts=defaults
               initrd /initramfs
               devicetree /msm8992-msft-lumia-octagon-talkman.dtb
           }
@@ -105,7 +105,7 @@ jobs:
               insmod fat
               insmod search_label
               search --no-floppy --label pmOS_boot --set=root
-              linux /vmlinuz earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos_rootfsopts=defaults
+              linux /Image earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos_rootfsopts=defaults
               initrd /initramfs
               devicetree /msm8992-msft-lumia-octagon-talkman.dtb
           }

@@ -4,7 +4,7 @@
 #
 #   build-talkman-sd-image.sh --vmlinuz F --initramfs F --dtb F --root-img F --out sd.img [--boot-mb 256]
 #
-# Layout (GPT): 1 MiB gap | pmOS_boot FAT32 (vmlinuz, initramfs, dtb) | pmOS_root ext4 (the root image, as is)
+# Layout (GPT): 1 MiB gap | pmOS_boot FAT32 (Image, initramfs, dtb) | pmOS_root ext4 (the root image, as is)
 # Nothing here touches a phone. The image only ever goes to a microSD card, by the person's own hand.
 set -euo pipefail
 
@@ -27,7 +27,7 @@ done
 for v in VMLINUZ INITRAMFS DTB ROOT_IMG OUT; do [ -n "${!v}" ] || die "missing --$(echo "$v" | tr 'A-Z_' 'a-z-')"; done
 for f in "$VMLINUZ" "$INITRAMFS" "$DTB" "$ROOT_IMG"; do [ -s "$f" ] || die "missing or empty: $f"; done
 case "$BOOT_MB" in ''|*[!0-9]*) die "--boot-mb must be a number" ;; esac
-for t in mkfs.vfat mcopy mdir sgdisk e2label e2fsck dumpe2fs truncate dd cmp sha256sum file; do
+for t in gzip od mkfs.vfat mcopy mdir sgdisk e2label e2fsck dumpe2fs truncate dd cmp sha256sum file; do
   command -v "$t" >/dev/null 2>&1 || die "tool not found: $t"
 done
 
@@ -40,13 +40,28 @@ e2fsck -fn "$ROOT_IMG" >/dev/null 2>&1 || die "e2fsck reports errors in $ROOT_IM
 # The initramfs is a gzip-compressed cpio archive (mkinitfs default)
 file -b "$INITRAMFS" | grep -qiE 'gzip|cpio|XZ|Zstandard|LZ4' || die "$INITRAMFS does not look like an initramfs"
 
+# ---- the kernel: GRUB on arm64 loads a raw arm64 "Image", not a gzip file ----
+# pmOS ships vmlinuz as gzip'd Image. Decompress it, then require the arm64 Image magic
+# "ARMd" at byte 56 (the header of Documentation/arch/arm64/booting); refuse anything else.
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+KERNEL="$WORK/Image"
+if [ "$(head -c2 "$VMLINUZ" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
+  gzip -dc "$VMLINUZ" > "$KERNEL" || die "cannot decompress $VMLINUZ"
+  echo "kernel: gzip decompressed, $(stat -c%s "$VMLINUZ") -> $(stat -c%s "$KERNEL") bytes"
+else
+  cp "$VMLINUZ" "$KERNEL"; echo "kernel: not gzip, used as is"
+fi
+magic="$(dd if="$KERNEL" bs=1 skip=56 count=4 status=none | od -An -c | tr -d ' \n')"
+[ "$magic" = "ARMd" ] || die "the kernel has no arm64 Image magic (ARMd at byte 56, found '${magic}'): GRUB would not load it"
+echo "kernel: arm64 Image magic ARMd ok"
+
 # ---- geometry (512-byte sectors, 1 MiB alignment) ----------------------------
 SS=512
 MIB=$((1024*1024))
 ROOT_BYTES=$(stat -c%s "$ROOT_IMG")
 BOOT_BYTES=$((BOOT_MB*MIB))
 # the files must fit in the FAT with room to spare
-NEED=$(( $(stat -c%s "$VMLINUZ") + $(stat -c%s "$INITRAMFS") + $(stat -c%s "$DTB") ))
+NEED=$(( $(stat -c%s "$KERNEL") + $(stat -c%s "$INITRAMFS") + $(stat -c%s "$DTB") ))
 [ $((NEED*2)) -le $BOOT_BYTES ] || die "boot files (${NEED} bytes) are too big for a ${BOOT_MB} MiB pmOS_boot: raise --boot-mb"
 # root partition: the image rounded up to a whole MiB
 ROOT_PART_BYTES=$(( (ROOT_BYTES + MIB - 1) / MIB * MIB ))
@@ -57,14 +72,13 @@ SIZE2=$((ROOT_PART_BYTES/SS))
 # 1 MiB in front, 1 MiB after the last partition for the backup GPT
 TOTAL_BYTES=$(( MIB + BOOT_BYTES + ROOT_PART_BYTES + MIB ))
 
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$(dirname "$OUT")"
 
 # ---- pmOS_boot: a FAT32 of its own, then dd'd into place --------------------
 BOOT_IMG="$WORK/boot.fat"
 truncate -s "$BOOT_BYTES" "$BOOT_IMG"
 mkfs.vfat -F 32 -n pmOS_boot -S 512 "$BOOT_IMG" >/dev/null
-mcopy -i "$BOOT_IMG" "$VMLINUZ"   ::vmlinuz
+mcopy -i "$BOOT_IMG" "$KERNEL"    ::Image
 mcopy -i "$BOOT_IMG" "$INITRAMFS" ::initramfs
 mcopy -i "$BOOT_IMG" "$DTB"       "::${DTB_NAME}"
 
@@ -94,7 +108,7 @@ OFF1=$((START1*SS))
 lab="$(mdir -i "${OUT}@@${OFF1}" :: 2>/dev/null | sed -n 's/^ Volume in drive . is \(.*\)$/\1/p')"
 lab="${lab%"${lab##*[![:space:]]}"}"   # FAT pads the 11-character label with spaces
 [ "$lab" = "pmOS_boot" ] && echo "  ok    FAT label pmOS_boot" || { echo "  FAIL  FAT label is '${lab}'"; fail=1; }
-for pair in "vmlinuz:$VMLINUZ" "initramfs:$INITRAMFS" "${DTB_NAME}:$DTB"; do
+for pair in "Image:$KERNEL" "initramfs:$INITRAMFS" "${DTB_NAME}:$DTB"; do
   dst="${pair%%:*}"; src="${pair#*:}"
   mcopy -n -i "${OUT}@@${OFF1}" "::${dst}" "$WORK/rb.bin" 2>/dev/null || { echo "  FAIL  ${dst} is missing in the FAT"; fail=1; continue; }
   if cmp -s "$WORK/rb.bin" "$src"; then echo "  ok    ${dst} identical to its source ($(stat -c%s "$src") bytes)"

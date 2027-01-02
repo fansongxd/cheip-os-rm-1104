@@ -30,7 +30,7 @@ xzcat talkman-sd.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
 
 Windows/macOS: dùng balenaEtcher (mở được `.xz`) và chọn đúng thẻ.
 
-Sau khi ghi, thẻ có hai phân vùng: `pmOS_boot` (FAT32: `vmlinuz`, `initramfs`, dtb) và `pmOS_root` (ext4).
+Sau khi ghi, thẻ có hai phân vùng: `pmOS_boot` (FAT32: `Image`, `initramfs`, dtb) và `pmOS_root` (ext4).
 Phần ext4 nhỏ hơn thẻ; để dùng hết dung lượng, sau khi vào được hệ thống chạy `resize2fs` trên phân vùng root.
 
 ## Bước 3: thêm mục GRUB (**đây là bước ghi lên điện thoại**)
@@ -52,6 +52,7 @@ Quay về như cũ bất cứ lúc nào: rút thẻ và chọn mục `talkman ke
 
 ## Giới hạn đã biết
 
+- `vmlinuz` của pmOS là gzip; workflow giải nén thành `Image` và từ chối nếu không thấy chữ ký arm64 `ARMd`. GRUB arm64 không nạp được file gzip.
 - Kernel và rootfs phải cùng một bản (mặc định 6.18.66); workflow cảnh báo nếu lệch, nhưng không dừng.
 - Rootfs này không có tài khoản đăng nhập bằng mật khẩu nếu lúc dựng bạn không đặt (xem `docs/TALKMAN-ROOTFS.md`).
 - Bản kernel 6.18.66 là bản của một cá nhân (`ankitsagwekar/linux-talkman`), không phải của postmarketOS; chữ ký của nó là khóa cục bộ.
