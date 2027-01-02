@@ -144,6 +144,8 @@ jobs:
           done
           if [ -n "$DEVINFO_SRC" ]; then
             cp -f "$DEVINFO_SRC" "${ROOT}/usr/share/deviceinfo/deviceinfo"
+            # 00-initramfs-base.files lists /etc/deviceinfo (CI run 53299720861: "failed to stat file")
+            cp -f "$DEVINFO_SRC" "${ROOT}/etc/deviceinfo"
           else
             echo "ERROR: deviceinfo not found for talkman" >&2
             exit 1
