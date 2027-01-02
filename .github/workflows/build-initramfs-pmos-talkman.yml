@@ -7,7 +7,7 @@ on:
         description: "Kernel version for mkinitfs"
         default: "6.18.66"
       kernel_apk_url:
-        description: "Kernel APK URL (optional)"
+        description: "Kernel APK URL (needed: mkinitfs has nothing to build for without a kernel)"
         default: ""
       kernel_apk_sha256:
         description: "Kernel APK SHA-256 (required if URL is set)"
@@ -30,7 +30,7 @@ jobs:
       - name: Host tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-user-static binfmt-support curl tar gzip zstd
+          sudo apt-get install -y -q qemu-user-static binfmt-support curl tar gzip zstd xz-utils cpio libarchive-tools
 
       - name: Kernel apk (optional)
         env:
@@ -143,26 +143,67 @@ jobs:
           done
 
           [ -f /usr/bin/qemu-aarch64-static ] && cp -f /usr/bin/qemu-aarch64-static "${ROOT}/usr/bin/qemu-aarch64-static"
-          chroot "$ROOT" /bin/sh -lc "set -e; mkinitfs -d /boot -no-bootdeploy || mkinitfs -d /boot"
+          CHECK="${SRC_DIR}/scripts/talkman-initramfs-check.sh"
+          OUT="${SRC_DIR}/out-initramfs"
+          mkdir -p "${OUT}/boot"
 
-          mkdir -p "${SRC_DIR}/out-initramfs/boot"
-          [ -f "${ROOT}/boot/vmlinuz" ] && cp -f "${ROOT}/boot/vmlinuz" "${SRC_DIR}/out-initramfs/boot/vmlinuz"
-          [ -f "${ROOT}/boot/linux.efi" ] && cp -f "${ROOT}/boot/linux.efi" "${SRC_DIR}/out-initramfs/boot/linux.efi"
-          [ -d "${ROOT}/boot/dtbs" ] && cp -a "${ROOT}/boot/dtbs" "${SRC_DIR}/out-initramfs/boot/dtbs"
-
-          INITRD_SRC="$(find "${ROOT}/boot" -maxdepth 1 \( -name 'initfs*' -o -name 'initramfs*' \) -type f | grep -v -- '-extra' | sort -V | tail -n1 || true)"
-          if [ -n "$INITRD_SRC" ]; then
-            cp -f "$INITRD_SRC" "${SRC_DIR}/out-initramfs/initramfs"
-          else
-            echo "WARNING: No initramfs/initfs produced in ${ROOT}/boot; exporting vmlinuz/linux.efi/dtbs only" >&2
-            find "$ROOT" -maxdepth 3 \( -name '*init*' -o -name '*.cpio*' \) 2>/dev/null || true
+          # Without a kernel package in the root mkinitfs has nothing to build for
+          MODDIR="$(ls -d "${ROOT}"/usr/lib/modules/*/ "${ROOT}"/lib/modules/*/ 2>/dev/null | sort -V | tail -n1 || true)"
+          MODDIR="${MODDIR%/}"
+          if [ -z "$MODDIR" ]; then
+            echo "ERROR: no kernel modules in the build root: give kernel_apk_url and kernel_apk_sha256" >&2
+            exit 1
           fi
+          echo "== kernel in the build root: $(basename "$MODDIR")"
+          # UNVERIFIED: that mkinitfs takes the kernel release from here
+          echo "== /usr/share/kernel"
+          ls -la "${ROOT}"/usr/share/kernel/*/ 2>&1 || echo "(the kernel package has no /usr/share/kernel/<flavor>/)"
+          cat "${ROOT}"/usr/share/kernel/*/kernel.release 2>/dev/null || true
 
-          chown -R "$(id -u):$(id -g)" "${SRC_DIR}/out-initramfs"
-          ls -la "${SRC_DIR}/out-initramfs" "${SRC_DIR}/out-initramfs/boot"
+          # SDHCI/MMC, ext4 and vfat for pmOS_root and pmOS_boot: list only what this kernel
+          # really has as loadable modules (a built-in one needs nothing)
+          bash "$CHECK" modules "$MODDIR" "${SRC_DIR}/device-microsoft-talkman/modules-initfs" \
+            > "${ROOT}/usr/share/mkinitfs/modules/10-talkman-storage.modules" 2> "${OUT}/modules-report.txt" \
+            || echo "WARNING: the kernel lacks a storage module (modules-report.txt)" >&2
+          cat "${OUT}/modules-report.txt"
+
+          # UNVERIFIED: the flags of this mkinitfs; the help text goes to the log to settle it
+          MKLOG="${OUT}/mkinitfs.log"
+          chroot "$ROOT" /bin/sh -lc 'mkinitfs -h' > "$MKLOG" 2>&1 || true
+          MKFLAGS="-d /boot"
+          if grep -q -- 'no-bootdeploy' "$MKLOG"; then
+            MKFLAGS="-d /boot -no-bootdeploy"
+          else
+            echo "WARNING: this mkinitfs does not list -no-bootdeploy: boot-deploy may repack the initramfs" >&2
+          fi
+          echo "== mkinitfs $MKFLAGS" | tee -a "$MKLOG"
+          if ! chroot "$ROOT" /bin/sh -lc "mkinitfs $MKFLAGS" >> "$MKLOG" 2>&1; then
+            tail -n 60 "$MKLOG" >&2
+            echo "ERROR: mkinitfs failed" >&2
+            exit 1
+          fi
+          tail -n 40 "$MKLOG"
+
+          [ -f "${ROOT}/boot/vmlinuz" ] && cp -f "${ROOT}/boot/vmlinuz" "${OUT}/boot/vmlinuz"
+          [ -f "${ROOT}/boot/linux.efi" ] && cp -f "${ROOT}/boot/linux.efi" "${OUT}/boot/linux.efi"
+          [ -d "${ROOT}/boot/dtbs" ] && cp -a "${ROOT}/boot/dtbs" "${OUT}/boot/dtbs"
+
+          # initramfs + initramfs-extra (pmOS needs both on pmOS_boot; UNVERIFIED), or the
+          # .initrd of linux.efi when mkinitfs/boot-deploy left no standalone file
+          COLLECT_RC=0
+          bash "$CHECK" collect "$ROOT" "$OUT" || COLLECT_RC=$?
+          chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$OUT" || true
+          if [ "$COLLECT_RC" -ne 0 ]; then
+            ls -la "$OUT" "${OUT}/boot"
+            echo "ERROR: no initramfs was produced (see the listing above and mkinitfs.log)" >&2
+            exit 1
+          fi
+          bash "$CHECK" verify "$OUT" "$MODDIR"
+          ls -la "$OUT" "${OUT}/boot"
           EOF
 
       - name: Upload initramfs artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: talkman-initramfs-${{ github.run_number }}
