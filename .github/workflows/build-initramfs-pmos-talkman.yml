@@ -186,6 +186,37 @@ jobs:
           # CI run of 2027-01-02: with -no-bootdeploy mkinitfs exited 0 after 0.2 s and left nothing
           # in /boot. UNVERIFIED reading: it builds the archives in a temp dir that boot-deploy
           # normally copies into /boot. So boot-deploy stays ON; the mkinitfs_flags input changes this.
+          # The pmOS file lists name merged-usr paths (/usr/sbin/losetup); this Alpine root keeps them in
+          # /sbin, /bin (CI run 53300215268: "failed to stat file /usr/sbin/losetup"). Copy each missing
+          # listed file from its other location, and report what is still missing, in ONE pass.
+          relink_lists() {
+            local r="$1" lst line p b alt fixed=0 gone=0
+            : > "${OUT}/filelist-missing.txt"
+            for lst in "$r"/usr/share/mkinitfs/files/*.files "$r"/etc/mkinitfs/files/*.files \
+                       "$r"/usr/share/mkinitfs/files-extra/*.files "$r"/etc/mkinitfs/files-extra/*.files; do
+              [ -f "$lst" ] || continue
+              while IFS= read -r line || [ -n "$line" ]; do
+                p="${line%%#*}"; p="${p%"${p##*[![:space:]]}"}"; p="${p#"${p%%[![:space:]]*}"}"
+                case "$p" in /*) ;; *) continue ;; esac
+                case "$p" in *[\*\?\[]*) continue ;; esac
+                if [ -e "${r}${p}" ] || [ -L "${r}${p}" ] || [ -e "${r}${p}.zst" ]; then continue; fi
+                b="${p##*/}"; alt=""
+                for c in "/sbin/$b" "/usr/sbin/$b" "/bin/$b" "/usr/bin/$b" "/lib/${p#/usr/lib/}" "/usr/lib/${p#/lib/}"; do
+                  [ "$c" = "$p" ] && continue
+                  if [ -f "${r}${c}" ] || [ -L "${r}${c}" ]; then alt="$c"; break; fi
+                done
+                if [ -n "$alt" ] && chroot "$r" /bin/sh -c 'mkdir -p "$(dirname "$2")" && cp -L "$1" "$2"' _ "$alt" "$p" 2>/dev/null; then
+                  echo "  relinked $p <- $alt"; fixed=$((fixed+1))
+                else
+                  echo "$p   (listed in ${lst#"$r"})" >> "${OUT}/filelist-missing.txt"; gone=$((gone+1))
+                fi
+              done < "$lst"
+            done
+            echo "== file lists: $fixed copied from another location, $gone still missing"
+            cat "${OUT}/filelist-missing.txt"
+          }
+          relink_lists "$ROOT"
+
           MKLOG="${OUT}/mkinitfs.log"
           MKFLAGS="${MKFLAGS:--d /boot}"
           case "$MKFLAGS" in
