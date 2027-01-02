@@ -12,6 +12,9 @@ on:
       kernel_apk_sha256:
         description: "Kernel APK SHA-256 (required if URL is set)"
         default: ""
+      mkinitfs_flags:
+        description: "Flags for mkinitfs (its help text is in mkinitfs.log). -no-bootdeploy left nothing in /boot"
+        default: "-d /boot"
 
 permissions:
   contents: read
@@ -47,6 +50,7 @@ jobs:
       - name: Generate initramfs with mkinitfs
         env:
           KVER: ${{ inputs.kernel_version }}
+          MKFLAGS: ${{ inputs.mkinitfs_flags }}
           PMOS_MIRROR: "http://mirror.postmarketos.org/postmarketos"
           ALPINE_MIRROR: "http://dl-cdn.alpinelinux.org/alpine"
           SRC_DIR: ${{ github.workspace }}
@@ -167,15 +171,15 @@ jobs:
             || echo "WARNING: the kernel lacks a storage module (modules-report.txt)" >&2
           cat "${OUT}/modules-report.txt"
 
-          # UNVERIFIED: the flags of this mkinitfs; the help text goes to the log to settle it
+          # CI run of 2027-01-02: with -no-bootdeploy mkinitfs exited 0 after 0.2 s and left nothing
+          # in /boot. UNVERIFIED reading: it builds the archives in a temp dir that boot-deploy
+          # normally copies into /boot. So boot-deploy stays ON; the mkinitfs_flags input changes this.
           MKLOG="${OUT}/mkinitfs.log"
-          chroot "$ROOT" /bin/sh -lc 'mkinitfs -h' > "$MKLOG" 2>&1 || true
-          MKFLAGS="-d /boot"
-          if grep -q -- 'no-bootdeploy' "$MKLOG"; then
-            MKFLAGS="-d /boot -no-bootdeploy"
-          else
-            echo "WARNING: this mkinitfs does not list -no-bootdeploy: boot-deploy may repack the initramfs" >&2
-          fi
+          MKFLAGS="${MKFLAGS:--d /boot}"
+          case "$MKFLAGS" in
+            *[!A-Za-z0-9\ /._=-]*) echo "ERROR: odd characters in mkinitfs_flags" >&2; exit 1 ;;
+          esac
+          chroot "$ROOT" /bin/sh -lc 'command -v mkinitfs boot-deploy; mkinitfs -h' > "$MKLOG" 2>&1 || true
           echo "== mkinitfs $MKFLAGS" | tee -a "$MKLOG"
           if ! chroot "$ROOT" /bin/sh -lc "mkinitfs $MKFLAGS" >> "$MKLOG" 2>&1; then
             tail -n 60 "$MKLOG" >&2
