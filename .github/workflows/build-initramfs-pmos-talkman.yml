@@ -57,7 +57,7 @@ jobs:
           ROOT="${WORK}/rootfs"
           HOST="${WORK}/host"
           rm -rf "$WORK"
-          mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/etc/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
+          mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/usr/share/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
 
           curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
@@ -114,9 +114,26 @@ jobs:
 
           install_unshare_shim "$ROOT"
 
-          if [ -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" ]; then
-            cp -f "${SRC_DIR}/device-microsoft-talkman/deviceinfo" "${ROOT}/etc/deviceinfo/deviceinfo"
+          rm -rf "${ROOT}/etc/deviceinfo"
+          DEVINFO_SRC=""
+          for cand in \
+            "${SRC_DIR}/device-microsoft-talkman/deviceinfo" \
+            "${SRC_DIR}/device-microsoft-talkman/deviceinfo.txt" \
+            "${SRC_DIR}/devices/microsoft-talkman/deviceinfo" \
+            "${SRC_DIR}/devices/microsoft-talkman/deviceinfo.txt"
+          do
+            if [ -f "$cand" ]; then
+              DEVINFO_SRC="$cand"
+              break
+            fi
+          done
+          if [ -n "$DEVINFO_SRC" ]; then
+            cp -f "$DEVINFO_SRC" "${ROOT}/usr/share/deviceinfo/deviceinfo"
+          else
+            echo "ERROR: deviceinfo not found for talkman" >&2
+            exit 1
           fi
+
           for m in "${SRC_DIR}/device-microsoft-talkman/"*modules* "${SRC_DIR}/device-microsoft-talkman/modules-initfs"; do
             [ -f "$m" ] && cp -f "$m" "${ROOT}/usr/share/mkinitfs/modules/00-device-microsoft-talkman.modules" && break
           done
