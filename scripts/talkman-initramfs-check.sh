@@ -137,7 +137,7 @@ describe() {
   local f="$1" tmp; tmp="$(mktemp)"
   decomp "$f" > "$tmp" 2>/dev/null || true
   err "   decompressed: $(stat -c%s "$tmp") bytes, $(grep -ac '070701' "$tmp") newc headers, $(grep -ac 'TRAILER!!!' "$tmp") trailer(s); $(file -b "$tmp" | cut -c1-70)"
-  newc_all < "$tmp" 1 2>/dev/null | head -80 | sed 's/^/   /' >&2 || true
+  newc_all x 1 < "$tmp" 2>/dev/null | head -80 | sed 's/^/   /' >&2 || true
   rm -f "$tmp"
 }
 

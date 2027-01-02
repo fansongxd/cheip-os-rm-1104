@@ -115,9 +115,12 @@ jobs:
           mount --bind "${ROOT}/boot" "${ROOT}/boot"
           trap 'umount -R "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/boot" "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
+          # postmarketos-initramfs holds init.sh, init_functions.sh and the mkinitfs file/dir lists
+          # (CI run 53299356483: without it mkinitfs logged "Unable to find dir" for all of them and
+          # built an 18-entry archive with no /init). Source: pmaports APKBUILD, UNVERIFIED for v26.06.
           chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
-            add postmarketos-mkinitfs busybox kmod util-linux
+            add postmarketos-initramfs postmarketos-mkinitfs busybox kmod util-linux
 
           if [ -f "${SRC_DIR}/work-in/kernel.apk" ]; then
             cp "${SRC_DIR}/work-in/kernel.apk" "${WORK}/kernel.apk"
