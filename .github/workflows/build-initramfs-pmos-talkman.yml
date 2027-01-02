@@ -57,7 +57,8 @@ jobs:
           ROOT="${WORK}/rootfs"
           HOST="${WORK}/host"
           rm -rf "$WORK"
-          mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/usr/share/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
+          mkdir -p "$ROOT/etc/apk/keys" "$ROOT/boot" "$ROOT/tmp" "$ROOT/proc" "$ROOT/dev" "$ROOT/usr/share/deviceinfo" "$ROOT/usr/share/mkinitfs/modules"
+          chmod 1777 "$ROOT/tmp"
           mkdir -p "${HOST}/work" "${HOST}/proc" "${HOST}/dev"
 
           curl -fsSL "${ALPINE_MIRROR}/v3.24/releases/x86_64/latest-releases.yaml" -o /tmp/rel.yaml
@@ -101,7 +102,10 @@ jobs:
           mount --make-rprivate "${HOST}/work" 2>/dev/null || true
           mount -t proc proc "${HOST}/proc"
           mount --bind /dev "${HOST}/dev"
-          trap 'umount -R "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
+          mount -t tmpfs -o size=512m tmpfs "${ROOT}/tmp"
+          mount -t proc proc "${ROOT}/proc"
+          mount --bind /dev "${ROOT}/dev"
+          trap 'umount -R "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || umount -l "${ROOT}/dev" "${ROOT}/proc" "${ROOT}/tmp" "${HOST}/work" "${HOST}/proc" "${HOST}/dev" 2>/dev/null || true' EXIT
 
           chroot "${HOST}" /sbin/apk --arch aarch64 --root /work/rootfs --initdb --allow-untrusted --no-interactive --no-scripts \
             --repositories-file /work/rootfs/etc/apk/repositories \
