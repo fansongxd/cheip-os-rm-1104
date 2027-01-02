@@ -60,8 +60,10 @@ jobs:
           MKFLAGS: ${{ inputs.mkinitfs_flags }}
           PMOS_MIRROR: "https://mirror.postmarketos.org/postmarketos"
           ALPINE_MIRROR: "https://dl-cdn.alpinelinux.org/alpine"
-          # postmarketOS signs its repository with this key (pmbootstrap ships the same file)
-          PMOS_KEY_URL: "https://gitlab.postmarketos.org/postmarketOS/pmbootstrap/-/raw/master/pmb/data/keys/build.postmarketos.org.rsa.pub"
+          # postmarketOS signs its repository with build.postmarketos.org.rsa.pub; pmbootstrap ships the same file.
+          # The path inside the repo has moved before, so the repo is cloned and the file found by name.
+          # The first repo that works is used.
+          PMOS_KEY_REPOS: "https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git https://gitlab.com/postmarketOS/pmbootstrap.git"
           PMOS_KEY_SHA256: ${{ inputs.pmos_key_sha256 }}
           ALLOW_UNTRUSTED: ${{ inputs.allow_untrusted }}
           SRC_DIR: ${{ github.workspace }}
@@ -127,9 +129,21 @@ jobs:
             echo "WARNING: allow_untrusted is on: package signatures are NOT checked" >&2
           else
             cp -f "${HOST}"/etc/apk/keys/*.pub "${ROOT}/etc/apk/keys/"
-            $CURL "$PMOS_KEY_URL" -o "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub"
+            KEYTMP="$(mktemp -d)"; KEYFILE=""; i=0
+            for repo in $PMOS_KEY_REPOS; do
+              i=$((i+1))
+              if GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$repo" "${KEYTMP}/r${i}" 2>"${KEYTMP}/err${i}"; then
+                KEYFILE="$(find "${KEYTMP}/r${i}" -name build.postmarketos.org.rsa.pub -not -path '*/.git/*' | head -n1)"
+                [ -n "$KEYFILE" ] && { echo "== postmarketOS key taken from ${repo}: ${KEYFILE#"${KEYTMP}/r${i}/"}"; break; }
+                echo "WARNING: ${repo} has no build.postmarketos.org.rsa.pub" >&2
+              else
+                echo "WARNING: could not clone ${repo}: $(tail -n1 "${KEYTMP}/err${i}")" >&2
+              fi
+            done
+            [ -n "$KEYFILE" ] || { echo "ERROR: no postmarketOS signing key found in: ${PMOS_KEY_REPOS}" >&2; exit 1; }
+            cp -f "$KEYFILE" "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub"
             head -n1 "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub" | grep -q -- '-----BEGIN PUBLIC KEY-----' \
-              || { echo "ERROR: the postmarketOS key from ${PMOS_KEY_URL} is not a PEM public key" >&2; exit 1; }
+              || { echo "ERROR: the postmarketOS key file is not a PEM public key" >&2; exit 1; }
             KEY_SHA="$(sha256sum "${ROOT}/etc/apk/keys/build.postmarketos.org.rsa.pub" | cut -d' ' -f1)"
             echo "== postmarketOS signing key sha256: ${KEY_SHA}"
             if [ -n "${PMOS_KEY_SHA256:-}" ]; then
