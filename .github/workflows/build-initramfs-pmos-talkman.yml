@@ -72,20 +72,20 @@ jobs:
             if [ -e "$t/sbin/unshare" ] && [ ! -e "$t/sbin/unshare.real" ]; then
               mv "$t/sbin/unshare" "$t/sbin/unshare.real"
               cat > "$t/sbin/unshare" <<'SHIM'
-#!/bin/sh
-if /sbin/unshare.real "$@"; then
-  exit 0
-fi
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --) shift; break ;;
-    -*) shift ;;
-    *)  break ;;
-  esac
-done
-[ "$#" -gt 0 ] || exit 0
-exec "$@"
-SHIM
+          #!/bin/sh
+          if /sbin/unshare.real "$@"; then
+            exit 0
+          fi
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --) shift; break ;;
+              -*) shift ;;
+              *)  break ;;
+            esac
+          done
+          [ "$#" -gt 0 ] || exit 0
+          exec "$@"
+          SHIM
               chmod 0755 "$t/sbin/unshare"
             fi
           }
