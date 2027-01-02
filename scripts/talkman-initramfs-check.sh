@@ -56,20 +56,89 @@ cmd_modules() {
 }
 
 # unpack <archive> <dest>: cpio, plain or gzip/xz/zstd/lz4
-unpack() {
-  mkdir -p "$2"
-  if command -v bsdtar >/dev/null 2>&1; then
-    bsdtar -xf "$1" -C "$2" --no-same-owner --no-same-permissions 2>/dev/null && { chmod -R u+rwX "$2" 2>/dev/null || true; return 0; }
-  fi
-  command -v cpio >/dev/null 2>&1 || { err "ERROR: need bsdtar or cpio to read $1"; return 1; }
+# Decompress one initramfs file to stdout (the compression is read from `file`)
+decomp() {
   case "$(file -b "$1")" in
     gzip*)   gzip -dc "$1" ;;
     XZ*)     xz -dc "$1" ;;
     Zstandard*) zstd -dc "$1" ;;
     LZ4*)    lz4 -dc "$1" ;;
     *)       cat "$1" ;;
-  esac | (cd "$2" && cpio -id --quiet --no-absolute-filenames 2>/dev/null)
+  esac
+}
+
+# Every "newc" cpio archive of a stream, one after the other (an initramfs may be several archives
+# glued together; bsdtar and cpio stop at the first TRAILER!!!). Regular files, dirs and symlinks only.
+# With -l it lists the paths instead of writing them.
+newc_all() {
+  python3 -I -c '
+import os, sys
+dest, listing = sys.argv[1], sys.argv[2] == "1"
+d = sys.stdin.buffer.read()
+i, n, made = 0, len(d), 0
+root = os.path.realpath(dest)
+while i < n:
+    j = d.find(b"070701", i)
+    if j < 0:
+        break
+    i = j
+    while i + 110 <= n and d[i:i+6] == b"070701":
+        h = [int(d[i+6+8*k:i+14+8*k], 16) for k in range(13)]
+        mode, filesize, namesize = h[1], h[6], h[11]
+        nm = d[i+110:i+110+namesize-1].decode("utf-8", "replace")
+        i = (i + 110 + namesize + 3) & ~3
+        body = d[i:i+filesize]
+        i = (i + filesize + 3) & ~3
+        if nm == "TRAILER!!!":
+            break
+        rel = nm.lstrip("/")
+        if rel in ("", ".") or ".." in rel.split("/"):
+            continue
+        if listing:
+            print(("l " if (mode & 0o170000) == 0o120000 else "d " if (mode & 0o170000) == 0o040000 else "f ") + rel)
+            continue
+        path = os.path.join(root, rel)
+        if os.path.realpath(os.path.dirname(path)) != root and not os.path.realpath(os.path.dirname(path)).startswith(root + os.sep):
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        t = mode & 0o170000
+        if t == 0o040000:
+            os.makedirs(path, exist_ok=True)
+        elif t == 0o120000:
+            if os.path.lexists(path): os.remove(path)
+            os.symlink(body.decode("utf-8", "replace"), path)
+        elif t == 0o100000:
+            if os.path.lexists(path): os.remove(path)
+            with open(path, "wb") as f: f.write(body)
+            os.chmod(path, (mode & 0o777) | 0o600)
+        made += 1
+' "$1" "${2:-0}"
+}
+
+unpack() {
+  mkdir -p "$2"
+  decomp "$1" | newc_all "$2" 0
+  if [ -z "$(ls -A "$2" 2>/dev/null)" ]; then
+    # not newc (or python failed): the old way
+    if command -v bsdtar >/dev/null 2>&1; then
+      bsdtar -xf "$1" -C "$2" --no-same-owner --no-same-permissions 2>/dev/null || true
+    fi
+    if [ -z "$(ls -A "$2" 2>/dev/null)" ]; then
+      command -v cpio >/dev/null 2>&1 || { err "ERROR: need bsdtar or cpio to read $1"; return 1; }
+      decomp "$1" | (cd "$2" && cpio -id --quiet --no-absolute-filenames 2>/dev/null) || true
+    fi
+  fi
   chmod -R u+rwX "$2" 2>/dev/null || true
+  [ -n "$(ls -A "$2" 2>/dev/null)" ]
+}
+
+# What is in an initramfs file: how many archives, the top-level names, the first paths (for the log)
+describe() {
+  local f="$1" tmp; tmp="$(mktemp)"
+  decomp "$f" > "$tmp" 2>/dev/null || true
+  err "   decompressed: $(stat -c%s "$tmp") bytes, $(grep -ac '070701' "$tmp") newc headers, $(grep -ac 'TRAILER!!!' "$tmp") trailer(s); $(file -b "$tmp" | cut -c1-70)"
+  newc_all < "$tmp" 1 2>/dev/null | head -80 | sed 's/^/   /' >&2 || true
+  rm -f "$tmp"
 }
 
 # PE sections of an EFI image; with a second argument, write that section's bytes to a file
@@ -149,6 +218,7 @@ cmd_verify() {
   [ -s "$out/initramfs" ] || { err "  FAIL  $out/initramfs is missing or empty"; return 1; }
   err "== stage 1: $out/initramfs ($(file -b "$out/initramfs" | cut -c1-60))"
   unpack "$out/initramfs" "$t/s1" || bad "cannot unpack initramfs"
+  if [ ! -e "$t/s1/init" ] && [ ! -L "$t/s1/init" ]; then err "   (no /init: what the file holds)"; describe "$out/initramfs"; fi
   [ -e "$t/s1/init" ] || [ -L "$t/s1/init" ] && ok "/init" || bad "no /init"
   x="$(find "$t/s1" \( -name busybox -o -name switch_root \) \( -type f -o -type l \) -print -quit 2>/dev/null || true)"
   if [ -n "$x" ]; then
