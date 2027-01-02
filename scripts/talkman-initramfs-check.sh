@@ -249,6 +249,15 @@ cmd_verify() {
     soft "stage 1 never mentions initramfs-extra (single-stage initramfs, or other naming)"
   fi
   n="$(find "$t/s1" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null | cut -c1-300)"; err "   top level of initramfs: $n"
+  if [ -f "$t/s1/init" ] && grep -qa 'extract_initramfs_extra' "$t/s1/init"; then
+    err "   /init around extract_initramfs_extra (does it skip loading when init_2nd.sh is already inside?):"
+    l="$(grep -an 'extract_initramfs_extra' "$t/s1/init" | tail -1 | cut -d: -f1)"
+    sed -n "$((l>28 ? l-28 : 1)),$((l+6))p" "$t/s1/init" | cut -c1-160 | sed 's/^/     | /' >&2 || true
+    if [ -f "$t/s1/init_functions.sh" ]; then
+      err "   extract_initramfs_extra() in init_functions.sh:"
+      grep -an -A14 '^extract_initramfs_extra()' "$t/s1/init_functions.sh" | cut -c1-160 | sed 's/^/     | /' >&2 || true
+    fi
+  fi
 
   stages=("$t/s1"); if [ -d "$t/s2" ]; then stages+=("$t/s2"); fi
   if grep -rqaI 'pmOS_root' "${stages[@]}" 2>/dev/null; then ok "the init scripts look for the label pmOS_root"
