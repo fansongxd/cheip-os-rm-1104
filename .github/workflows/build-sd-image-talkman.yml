@@ -1,0 +1,124 @@
+name: Build microSD image (Lumia 950 talkman)
+
+# Puts the outputs of two earlier runs into ONE microSD image:
+#   - "Build initramfs (pmOS talkman)"  -> vmlinuz, initramfs, dtb
+#   - "Build rootfs (Lumia 950 talkman)" -> microsoft-talkman-root.img.xz
+# It only makes a file to download. NOTHING here writes to a phone. The image is written to a
+# microSD card by the person, by hand (see docs/TALKMAN-SD.md). Never tested on the phone.
+on:
+  workflow_dispatch:
+    inputs:
+      initramfs_run_id:
+        description: "Run ID of a successful 'Build initramfs (pmOS talkman)' run (the number in its URL)"
+        required: true
+      rootfs_run_id:
+        description: "Run ID of a successful 'Build rootfs (Lumia 950 talkman)' run"
+        required: true
+      boot_mb:
+        description: "Size of the pmOS_boot partition in MiB"
+        default: "256"
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dosfstools mtools gdisk e2fsprogs xz-utils file cpio
+
+      - name: Fetch the inputs from the two runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INIT_RUN: ${{ inputs.initramfs_run_id }}
+          ROOT_RUN: ${{ inputs.rootfs_run_id }}
+        run: |
+          case "$INIT_RUN$ROOT_RUN" in *[!0-9]*|"") echo "::error::run IDs must be numbers"; exit 1 ;; esac
+          mkdir -p in/init in/root out
+          gh run download "$INIT_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'talkman-initramfs-*' --dir in/init
+          gh run download "$ROOT_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'talkman-rootfs-*'    --dir in/root
+          echo "== initramfs run $INIT_RUN"; find in/init -type f | sort | head -30
+          echo "== rootfs run $ROOT_RUN";    find in/root -type f | sort | head -30
+
+      - name: Locate the files
+        run: |
+          set -euo pipefail
+          one() { local f; f="$(find "$1" -type f -name "$2" -not -path '*/dtbs/*.dtbo' | sort | head -n1)"; [ -n "$f" ] || { echo "::error::no $2 under $1"; exit 1; }; echo "$f"; }
+          INITRAMFS="$(one in/init initramfs)"
+          VMLINUZ="$(one in/init vmlinuz)"
+          DTB="$(one in/init msm8992-msft-lumia-octagon-talkman.dtb)"
+          ROOTXZ="$(one in/root microsoft-talkman-root.img.xz)"
+          # the rootfs artifact carries its own SHA256SUMS: check the image against it
+          SUMS="$(dirname "$ROOTXZ")/SHA256SUMS"
+          if [ -f "$SUMS" ]; then (cd "$(dirname "$ROOTXZ")" && sha256sum -c --ignore-missing SHA256SUMS); else echo "::warning::no SHA256SUMS next to the root image"; fi
+          xz -dk -T0 "$ROOTXZ"
+          ROOTIMG="${ROOTXZ%.xz}"
+          { echo "INITRAMFS=$INITRAMFS"; echo "VMLINUZ=$VMLINUZ"; echo "DTB=$DTB"; echo "ROOTIMG=$ROOTIMG"; } >> "$GITHUB_ENV"
+          ls -la "$INITRAMFS" "$VMLINUZ" "$DTB" "$ROOTIMG"
+          sha256sum "$INITRAMFS" "$VMLINUZ" "$DTB"
+
+      - name: Do the kernel and the root image belong together? (soft check)
+        run: |
+          # The initramfs and the root image each carry /lib/modules/<release>; vmlinuz must be that release.
+          rel_root="$( { debugfs -R 'ls -p /lib/modules' "$ROOTIMG" 2>/dev/null; debugfs -R 'ls -p /usr/lib/modules' "$ROOTIMG" 2>/dev/null; } | awk -F/ 'NF>5 && $6 !~ /^\.{1,2}$/ && $6!="" {print $6}' | sort -u | tr '\n' ' ' || true)"
+          rel_init="$(grep -aoE 'kernel [0-9]+\.[0-9]+\.[0-9]+[^: ]*' "$(dirname "$INITRAMFS")/modules-report.txt" 2>/dev/null | head -1 | cut -d' ' -f2 || true)"
+          echo "modules in the root image : ${rel_root:-(none found)}"
+          echo "kernel of the initramfs    : ${rel_init:-(unknown)}"
+          if [ -n "$rel_init" ] && [ -n "$rel_root" ] && ! printf '%s' " $rel_root" | grep -q -- "${rel_init}"; then
+            echo "::warning::the root image has modules for ${rel_root}, the initramfs was built for ${rel_init}: they must be the same kernel"
+          fi
+
+      - name: Build the image
+        run: |
+          bash scripts/build-talkman-sd-image.sh --vmlinuz "$VMLINUZ" --initramfs "$INITRAMFS" --dtb "$DTB" \
+            --root-img "$ROOTIMG" --out out/talkman-sd.img --boot-mb "${{ inputs.boot_mb }}" | tee out/build.log
+
+      - name: GRUB entries and checksums
+        run: |
+          cat > out/grub-talkman-sd.cfg <<'GRUB'
+          # Two entries to ADD to the grub.cfg on EFIESP (keep the existing "talkman kernel debug" entry).
+          # GRUB finds the card's boot partition by its FAT label, not by a number.
+          # UNVERIFIED: that this UEFI/GRUB can read a microSD card at all.
+          menuentry "postmarketOS talkman (SD) - debug shell" {
+              insmod part_gpt
+              insmod fat
+              insmod search_label
+              search --no-floppy --label pmOS_boot --set=root
+              linux /vmlinuz earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos.debug-shell pmos_rootfsopts=defaults
+              initrd /initramfs
+              devicetree /msm8992-msft-lumia-octagon-talkman.dtb
+          }
+
+          menuentry "postmarketOS talkman (SD)" {
+              insmod part_gpt
+              insmod fat
+              insmod search_label
+              search --no-floppy --label pmOS_boot --set=root
+              linux /vmlinuz earlycon=efifb keep_bootcon console=tty0 loglevel=8 ignore_loglevel consoleblank=0 clk_ignore_unused pd_ignore_unused pmos_rootfsopts=defaults
+              initrd /initramfs
+              devicetree /msm8992-msft-lumia-octagon-talkman.dtb
+          }
+          GRUB
+          cd out
+          xz -T0 -3 -f talkman-sd.img
+          sha256sum talkman-sd.img.xz grub-talkman-sd.cfg > SHA256SUMS
+          cat SHA256SUMS; ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: talkman-sd-image-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
